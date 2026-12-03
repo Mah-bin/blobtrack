@@ -1,29 +1,8 @@
-"""blobtrack CLI command handlers - integration layer.
+"""Handlers for every ``blob`` command.
 
-Responsibilities, in order of the pipeline:
-
-    init      create a repository
-    add       chunk, hash, compress, deduplicate and store a file
-    commit    snapshot tracked files as an immutable commit
-    log       show history
-    checkout  restore a snapshot to the working tree
-    rm        stop tracking a path
-    fsck      verify repository integrity
-    gc        delete chunks no commit references
-    migrate   move legacy flat chunks into the fan-out layout
-    branch    list or create branches
-    switch    move the current branch pointer
-    merge     join two branches
-    push/pull delta-synchronize with a remote
-
-Shared conventions
-------------------
-* Errors go to stderr and exit 1. Success goes to stdout and exits 0.
-* Nothing is printed until the durable write it describes has succeeded, so a
-  rendering failure can never make a failed operation look successful.
-* User-supplied text (paths, commit messages) is printed with Rich markup
-  disabled. Otherwise a filename like ``a[/]b`` or a message containing
-  ``[/red]`` would be parsed as a style tag and raise mid-operation.
+Conventions: errors go to stderr with exit code 1; success messages are only
+printed after the change is on disk; user text (paths, messages) is printed
+with Rich markup disabled so names like ``a[/]b`` print as-is.
 """
 
 from __future__ import annotations
@@ -71,13 +50,11 @@ from blobtrack.storage.paths import (
     to_repo_relative,
 )
 
-# ---------------------------------------------------------------------------
-# Output helpers
-# ---------------------------------------------------------------------------
+# --- Output helpers ---
 
 
 def _print_success(msg: str) -> None:
-    """Print a success line to stdout. Never interprets Rich markup."""
+    """Print a success line to stdout."""
     if HAS_RICH and console:
         console.print(msg, markup=False, highlight=False)
     else:
@@ -85,7 +62,7 @@ def _print_success(msg: str) -> None:
 
 
 def _print_error(msg: str) -> None:
-    """Print an error to stderr. Never interprets Rich markup."""
+    """Print an error to stderr."""
     if HAS_RICH and error_console:
         error_console.print(f"Error: {msg}", markup=False, highlight=False)
     else:
@@ -93,7 +70,7 @@ def _print_error(msg: str) -> None:
 
 
 def _print_plain(msg: str, style: str = "") -> None:
-    """Print a dim/helper line to stdout without markup interpretation."""
+    """Print a plain or dimmed line to stdout."""
     if HAS_RICH and console:
         console.print(msg, style=style, markup=False, highlight=False)
     else:
@@ -101,7 +78,7 @@ def _print_plain(msg: str, style: str = "") -> None:
 
 
 def _fail(msg: str) -> None:
-    """Report an error and exit non-zero."""
+    """Print an error and exit with code 1."""
     _print_error(msg)
     sys.exit(1)
 
@@ -122,13 +99,7 @@ def _format_duration(seconds: float) -> str:
 
 
 def _warn_backend_once() -> None:
-    """Warn once per process when content-defined chunking is running slowly.
-
-    Chunking is ~90% of the cost of adding a file, because the rolling hash is
-    a sequential recurrence that only runs fast in compiled code. When we are on
-    the pure-Python backend the user should know, because the obvious fix is a
-    one-line install rather than anything they did wrong.
-    """
+    """Warn once if chunking is on the slow pure-Python backend."""
     from blobtrack.core.chunker import CDC_BACKEND, backend_description
 
     if CDC_BACKEND != "python" or getattr(_warn_backend_once, "_warned", False):
@@ -145,20 +116,18 @@ def _warn_backend_once() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Repository plumbing
-# ---------------------------------------------------------------------------
+# --- Repository plumbing ---
 
 
 def _find_repo_root(start: pathlib.Path | None = None) -> pathlib.Path | None:
-    """Backwards-compatible alias for resolve_repo_root."""
+    """Alias for resolve_repo_root, kept for older callers."""
     return resolve_repo_root(start)
 
 
 def _open_repo_storage(
     cwd: pathlib.Path | None = None,
 ):
-    """Open (IndexDB, LocalStore) for the repository containing cwd."""
+    """Return ``(repo_root, IndexDB, LocalStore)`` for the current repository."""
     repo_root = resolve_repo_root(cwd)
     if repo_root is None:
         _fail("not a blobtrack repository (or any parent up to root). Run 'blob init' first.")
@@ -172,9 +141,7 @@ def _open_repo_storage(
 
         db = _IndexDB(db_path)
 
-        # Refuse to operate on a repository whose chunking format differs from
-        # this build. Chunk boundaries determine chunk hashes, so writing to a
-        # mismatch would make that history unverifiable and unreconstructable.
+        # Refuse repositories created with different chunker settings.
         try:
             db.verify_format_signature()
         except FormatMismatchError as exc:
@@ -189,7 +156,7 @@ def _open_repo_storage(
 
 
 def _update_progress_bar(progress, task_id, **kwargs) -> None:
-    """Best-effort progress update; never let UI break the operation."""
+    """Update a progress bar, ignoring any display errors."""
     if progress is None or task_id is None:
         return
     try:
@@ -198,18 +165,13 @@ def _update_progress_bar(progress, task_id, **kwargs) -> None:
         pass
 
 
-# ---------------------------------------------------------------------------
-# init
-# ---------------------------------------------------------------------------
+# --- init ---
 
 
 def cmd_init(cwd: pathlib.Path | None = None) -> None:
-    """Create a new blobtrack repository.
+    """Create ``.blobtrack/`` in the current folder.
 
-    Creates ``.blobtrack/objects/``, ``.blobtrack/commits/`` and an initialized
-    ``.blobtrack/index.db``. Refuses to touch an existing repository and rolls
-    back completely if any step fails, so a half-created repository is never
-    left behind.
+    Fails if one already exists, and removes a half-created one on error.
     """
     base = pathlib.Path.cwd() if cwd is None else pathlib.Path(cwd)
     base = base.resolve()
@@ -232,17 +194,13 @@ def cmd_init(cwd: pathlib.Path | None = None) -> None:
             except Exception:
                 pass
 
-        # Build the schema through IndexDB so init and normal use agree.
         from blobtrack.storage.index_db import IndexDB
 
-        # Do this before importing anything that pulls in fastcdc, so a user
-        # without the `speed` extra does not see the library's own banner on a
-        # command that never chunks anything.
+        # Before anything imports fastcdc, so its own banner stays hidden.
         _warn_backend_once()
 
         db = IndexDB(blobtrack_dir / "index.db")
-        # Stamp the chunking format. Every later command checks this, so a
-        # build with different chunk sizes cannot silently corrupt this repo.
+        # Record the chunker settings; every later command checks them.
         db.record_format_signature()
         db.close()
 
@@ -259,18 +217,11 @@ def cmd_init(cwd: pathlib.Path | None = None) -> None:
     _print_success(f"Initialized empty blobtrack repository in {blobtrack_dir}")
 
 
-# ---------------------------------------------------------------------------
-# add
-# ---------------------------------------------------------------------------
+# --- add ---
 
 
 def cmd_add(filepath: str) -> None:
-    """Chunk, compress, deduplicate and store a file.
-
-    Streams the file through content-defined chunking, hashing and compressing
-    each chunk in parallel. Chunks already in the store are reused rather than
-    rewritten, which is what makes repeated adds of similar large files cheap.
-    """
+    """Chunk a file, store any new chunks, and mark it as tracked."""
     repo_root = resolve_repo_root()
     if repo_root is None:
         _fail("not a blobtrack repository (or any parent up to root). Run 'blob init' first.")
@@ -313,7 +264,6 @@ def cmd_add(filepath: str) -> None:
     _warn_backend_once()
 
     try:
-        # add always compresses: every chunk may need to be written.
         processed_iter = process_chunks(
             chunk_file_streaming(str(target)), batch_size=16, max_workers=8
         )
@@ -417,28 +367,21 @@ def cmd_add(filepath: str) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# commit
-# ---------------------------------------------------------------------------
+# --- commit ---
 
 
 def _resolve_file_chunks(index_db: IndexDB, disk_path: pathlib.Path) -> list[dict]:
-    """Chunk boundaries for one file, preferring the cache.
+    """Return a file's chunks as ``{hash, offset, length}`` dicts.
 
-    Content-defined chunking is deterministic, so a file whose SHA-256 we have
-    seen before will produce exactly the same boundaries. We therefore hash the
-    file (cheap, C speed) and consult the cache before paying for the rolling
-    hash (expensive, and the dominant cost of a commit).
-
-    Returns a list of ``{hash, offset, length}`` in file order.
+    Looks up the whole-file hash in the boundary cache first and only runs
+    the chunker on a miss.
     """
     from blobtrack.core.chunker import chunk_file_streaming
     from blobtrack.core.hasher import hash_bytes, hash_file_streaming
 
     file_size = disk_path.stat().st_size
 
-    # A file that fits in a single chunk needs no CDC at all; hashing it is
-    # the whole job.
+    # Small files are always one chunk.
     from blobtrack.core.chunker import MIN_CHUNK_SIZE
 
     if file_size <= MIN_CHUNK_SIZE:
@@ -469,18 +412,11 @@ def _build_commit_tree(
     local_store,
     repo_root: pathlib.Path,
 ) -> tuple[list[str] | None, list[dict], int, int, int, int]:
-    """Chunk every tracked file and return the commit's data.
+    """Chunk every tracked file, storing new chunks along the way.
 
-    Missing tracked files are a hard error. Silently skipping them would let a
-    commit quietly drop a file from history while reporting success, which is
-    the single worst failure mode a version control system can have.
-
-    Returns:
-        (combined_hashes, file_chunk_mappings, files_count, chunks_count,
-         new_chunks_stored, cache_hits)
-
-    Raises:
-        FileNotFoundError: a tracked file is missing from disk.
+    Returns ``(combined_hashes, file_chunk_mappings, files_count,
+    chunks_count, new_chunks_stored, cache_hits)``. Raises FileNotFoundError
+    if a tracked file is missing, rather than quietly dropping it.
     """
     from blobtrack.core.packer import compress
 
@@ -552,9 +488,7 @@ def _build_commit_tree(
 
                 compressed_size = 0
                 if not local_store.has_chunk(chunk_hash):
-                    # Only store what we do not already have. Reading the bytes
-                    # is unavoidable for a chunk we have never seen, but it is
-                    # skipped entirely on every later commit.
+                    # New chunk: read, compress and store it.
                     with open(disk_path, "rb") as handle:
                         handle.seek(chunk["offset"])
                         raw = handle.read(chunk["length"])
@@ -619,12 +553,7 @@ def _build_commit_tree(
 
 
 def cmd_commit(message: str) -> None:
-    """Snapshot every tracked file as an immutable commit.
-
-    The Merkle root is built over the ordered chunk hashes of every tracked
-    file, so the root identifies the exact repository state. The parent is the
-    previous commit on the current branch.
-    """
+    """Save every tracked file as a new commit on the current branch."""
     from blobtrack.core.differ import compute_delta_by_set
     from blobtrack.core.merkle_tree import build_tree
 
@@ -683,9 +612,7 @@ def cmd_commit(message: str) -> None:
         timestamp = time.time()
         commit_hash = _compute_commit_hash(merkle_root, message, timestamp, parent_hash)
 
-        # Content-based delta. A positional walk under-reports shared content
-        # whenever an edit shifts chunk positions, which is the normal case for
-        # CDC, so the set-based diff is the honest number to show.
+        # Set-based, so chunks moved by an insertion don't count as changed.
         delta_info = ""
         if parent_tree is not None:
             delta = compute_delta_by_set(parent_tree, new_tree)
@@ -694,8 +621,6 @@ def cmd_commit(message: str) -> None:
                 f"-{len(delta['removed'])} ={len(delta['unchanged'])}"
             )
 
-        # Persist first, print second: output must never precede the durable
-        # write it claims to describe.
         index_db.save_commit(
             commit_hash=commit_hash,
             message=message,
@@ -733,20 +658,14 @@ def cmd_commit(message: str) -> None:
 def _compute_commit_hash(
     merkle_root: str, message: str, timestamp: float, parent_hash: str | None
 ) -> str:
-    """Content-derived commit id.
-
-    Includes the timestamp so two identical snapshots produce distinct
-    commits, and the parent so the chain is tamper-evident.
-    """
+    """SHA-256 of the Merkle root, message, timestamp and parent."""
     from blobtrack.core.hasher import hash_bytes
 
     payload = f"{merkle_root}:{message}:{timestamp}:{parent_hash or ''}"
     return hash_bytes(payload.encode("utf-8"))
 
 
-# ---------------------------------------------------------------------------
-# log
-# ---------------------------------------------------------------------------
+# --- log ---
 
 
 def cmd_log() -> None:
@@ -756,8 +675,7 @@ def cmd_log() -> None:
     try:
         branch = index_db.get_current_branch()
         head = index_db.get_branch_head(branch)
-        # include_tree=False: history display does not need the (potentially
-        # multi-megabyte) Merkle trees, and parsing them is pure waste.
+        # The trees aren't needed for display and can be large.
         commits = index_db.list_commits(include_tree=False)
     finally:
         try:
@@ -791,8 +709,7 @@ def cmd_log() -> None:
         table.add_column("Date", style="dim")
         table.add_column("Parent", style="yellow")
         for commit in commits:
-            # Text(...) renders literally; a bare str would be parsed for
-            # markup and a message like "fix [/red]" would raise here.
+            # Text() so messages containing [brackets] aren't read as markup.
             table.add_row(
                 commit["commit_hash"][:12],
                 Text((commit.get("message") or "")[:50]),
@@ -818,19 +735,13 @@ def cmd_log() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# checkout
-# ---------------------------------------------------------------------------
+# --- checkout ---
 
 
 def _resolve_commit_reference(index_db: IndexDB, reference: str) -> str:
-    """Resolve a branch name or (possibly abbreviated) commit hash.
+    """Resolve a branch name, full hash or unique hash prefix to a commit hash.
 
-    Branch names win over hashes, matching what a user typing ``blob checkout
-    main`` expects.
-
-    Raises:
-        KeyError: no branch and no unique commit matches.
+    Branch names win. Raises KeyError if nothing (or more than one commit) matches.
     """
     ref_value = index_db.get_ref(branch_ref_name(reference))
     if ref_value:
@@ -862,14 +773,9 @@ def _restore_commit(
     repo_root: pathlib.Path,
     commit_hash: str,
 ) -> tuple[int, int, int]:
-    """Write every file in a commit back to the working tree.
+    """Write every file in a commit to disk, verifying each chunk.
 
-    Each restored file is verified chunk-by-chunk against its SHA-256 before
-    being moved into place, so a corrupt object is reported instead of being
-    silently written out.
-
-    Returns:
-        (files_restored, chunks_written, bytes_written)
+    Returns ``(files_restored, chunks_written, bytes_written)``.
     """
     import tempfile
 
@@ -921,7 +827,6 @@ def _restore_commit(
                 for ref in chunk_refs:
                     chunk_hash = ref["chunk_hash"]
                     try:
-                        # verify=True: the bytes are about to become a user file.
                         compressed = local_store.retrieve_chunk(chunk_hash, verify=True)
                     except FileNotFoundError:
                         _fail(
@@ -979,19 +884,13 @@ def _restore_commit(
 
 
 def cmd_checkout(commit_hash: str) -> None:
-    """Restore a commit's files into the working tree.
-
-    Accepts a full hash, an abbreviated hash, or a branch name. Tracked files
-    present in the commit are rewritten; unrelated untracked files are left
-    alone. Every chunk is verified before it is written.
-    """
+    """Restore the files of a commit or branch."""
     import re
 
     if not commit_hash or not commit_hash.strip():
         _fail("commit hash cannot be empty")
 
     reference = commit_hash.strip()
-    # A reference is either a branch name or hex. Anything else is a typo.
     looks_like_hash = bool(re.fullmatch(r"[0-9a-fA-F]{6,64}", reference))
     if not looks_like_hash and not re.fullmatch(r"[A-Za-z0-9._/-]{1,255}", reference):
         _fail(f"invalid commit reference: {commit_hash}")
@@ -1027,23 +926,13 @@ def cmd_checkout(commit_hash: str) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# rm
-# ---------------------------------------------------------------------------
+# --- rm ---
 
 
 def cmd_rm(filepath: str, recursive: bool = False) -> None:
-    """Stop tracking one path, or every path under a directory.
+    """Stop tracking a file, or every file under a folder with ``recursive``.
 
-    Removes the path from the manifest. Existing commits are untouched -- this
-    is how you record that a tracked file was intentionally deleted rather than
-    having it silently disappear from history on the next commit.
-
-    Works on paths that are already gone from disk, which is the usual reason to
-    run it. A directory argument removes every tracked path beneath it, so
-    ``blob rm Documents`` matches ``blob rm Documents/my report.docx``.
-
-    Chunks that no commit references become reclaimable with ``blob gc``.
+    Works for files already deleted from disk. Existing commits keep them.
     """
     repo_root, index_db, _ = _open_repo_storage()
 
@@ -1087,15 +976,9 @@ def cmd_rm(filepath: str, recursive: bool = False) -> None:
 def _resolve_rm_targets(
     index_db: IndexDB, repo_root: pathlib.Path, filepath: str, recursive: bool
 ) -> list[str]:
-    """Work out which repo-relative paths a `blob rm` invocation refers to.
+    """Return the tracked paths a ``blob rm`` argument refers to.
 
-    Handles three cases:
-
-    1. the file is on disk inside the repo -> use its repo-relative path;
-    2. it is already gone -> match on the normalized relative path;
-    3. it names a directory -> every tracked path beneath it, which requires
-       ``recursive`` so that ``blob rm Documents`` cannot quietly untrack a
-       whole tree by accident.
+    Folders need ``recursive``, so a whole tree can't be untracked by accident.
     """
     try:
         target = resolve_input_path(filepath)
@@ -1105,8 +988,7 @@ def _resolve_rm_targets(
     try:
         rel_posix = to_repo_relative(target, repo_root)
     except UnsafePathError:
-        # Outside the repository, or already deleted. Fall back to treating the
-        # argument as a repo-relative path so `rm` still works on missing files.
+        # Possibly already deleted; treat the argument as a stored path.
         rel_posix = pathlib.Path(filepath).as_posix()
 
     # Normalize separators and collapse "." without resolving symlinks.
@@ -1121,7 +1003,7 @@ def _resolve_rm_targets(
     if index_db.get_file(rel_posix) is not None:
         return [rel_posix]
 
-    # Not tracked as a file: is it a directory we should expand?
+    # Not a tracked file; maybe a folder.
     tracked = [record["path"] for record in index_db.list_files()]
     prefix = rel_posix + "/"
     descendants = [p for p in tracked if p.startswith(prefix)]
@@ -1137,22 +1019,13 @@ def _resolve_rm_targets(
     raise SystemExit(1)
 
 
-# ---------------------------------------------------------------------------
-# fsck
-# ---------------------------------------------------------------------------
+# --- fsck ---
 
 
 def cmd_fsck() -> None:
-    """Verify repository integrity.
+    """Check that every chunk used by a commit exists and matches its hash.
 
-    Checks four things:
-
-    1. every chunk referenced by a commit exists in the object store;
-    2. every stored chunk decompresses and hashes to the name it is filed under;
-    3. how many chunks are unreferenced (reclaimable via ``gc``);
-    4. whether chunks exist on disk that the database has never heard of.
-
-    Exits 1 if anything is wrong, so it is usable in CI or a pre-push hook.
+    Exits 1 if anything is missing or corrupt.
     """
     from blobtrack.core.integrity import scan_chunks
 
@@ -1243,18 +1116,11 @@ def cmd_fsck() -> None:
             pass
 
 
-# ---------------------------------------------------------------------------
-# gc
-# ---------------------------------------------------------------------------
+# --- gc ---
 
 
 def cmd_gc(dry_run: bool = False) -> None:
-    """Delete chunks that no commit references.
-
-    Uses the set of chunks referenced by *any* commit as the definition of
-    "alive", so anything a commit could ever need is preserved. Only truly
-    unreferenced objects are removed.
-    """
+    """Delete chunks that no commit uses."""
     repo_root, index_db, local_store = _open_repo_storage()
 
     try:
@@ -1306,19 +1172,11 @@ def cmd_gc(dry_run: bool = False) -> None:
             pass
 
 
-# ---------------------------------------------------------------------------
-# migrate
-# ---------------------------------------------------------------------------
+# --- migrate ---
 
 
 def cmd_migrate(dry_run: bool = False) -> None:
-    """Move legacy flat-layout chunks into the fan-out layout.
-
-    Repositories created before the fan-out change stored chunks directly in
-    ``.blobtrack/objects/``. Reads already fall back to that location, so this
-    is purely housekeeping -- it makes large directories faster to list and
-    removes the ambiguity.
-    """
+    """Move chunks from the old flat layout into subfolders."""
     repo_root, index_db, local_store = _open_repo_storage()
 
     try:
@@ -1354,9 +1212,7 @@ def cmd_migrate(dry_run: bool = False) -> None:
         )
 
 
-# ---------------------------------------------------------------------------
-# branch / switch / merge
-# ---------------------------------------------------------------------------
+# --- branch / switch / merge ---
 
 
 def cmd_branch(name: str | None = None, delete: bool = False) -> None:
@@ -1411,7 +1267,7 @@ def cmd_branch(name: str | None = None, delete: bool = False) -> None:
 
 
 def cmd_switch(branch: str) -> None:
-    """Point the current branch at another branch's commit."""
+    """Make ``branch`` the current branch. Files on disk are left alone."""
     repo_root, index_db, _ = _open_repo_storage()
 
     try:
@@ -1436,16 +1292,10 @@ def cmd_switch(branch: str) -> None:
 
 
 def cmd_merge(branch: str) -> None:
-    """Merge another branch into the current one.
+    """Merge ``branch`` into the current branch.
 
-    This is a content-level union, appropriate for large binaries: files
-    present on only one side are taken from that side, and files changed on
-    both sides to *different* content are reported as conflicts rather than
-    silently resolved, because there is no sensible line-level merge for a
-    20 GB video.
-
-    Fast-forwards when the current branch is an ancestor, so the common case
-    stays linear.
+    Fast-forwards when possible. Otherwise files are combined whole: a file on
+    one side is kept, and a file that differs between the two is a conflict.
     """
     from blobtrack.core.merkle_tree import build_tree
 
@@ -1466,8 +1316,6 @@ def cmd_merge(branch: str) -> None:
         if not current_head:
             _fail(f"branch '{current}' has no commits")
 
-        # Fast-forward when the current branch is an ancestor of the other,
-        # i.e. the other branch is simply ahead and shares our history.
         if index_db.is_ancestor(current_head, other_head):
             index_db.set_branch_head(current, other_head)
             _print_success(f"Fast-forwarded {current} to {other_head[:12]}")
@@ -1477,7 +1325,6 @@ def cmd_merge(branch: str) -> None:
             )
             return
 
-        # Collect each side's file -> ordered chunk hashes.
         def _snapshot(commit_hash: str) -> dict[str, list[str]]:
             grouped: dict[str, list[str]] = defaultdict(list)
             for ref in index_db.get_commit_chunk_refs(commit_hash):
@@ -1515,7 +1362,7 @@ def cmd_merge(branch: str) -> None:
             )
             sys.exit(1)
 
-        # Rebuild offsets/lengths from stored chunk metadata.
+        # Offsets and lengths come from the stored chunk sizes.
         mappings: list[dict] = []
         combined: list[str] = []
         for path in sorted(merged):
@@ -1577,13 +1424,11 @@ def cmd_merge(branch: str) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# push / pull
-# ---------------------------------------------------------------------------
+# --- push / pull ---
 
 
 def _sync_stats_table(title: str, stats: dict, elapsed: float) -> None:
-    """Render a transfer summary. Never raises on odd input."""
+    """Print the push/pull summary table."""
     transferred = stats.get("transferred_chunks", 0)
     skipped = stats.get("skipped_chunks", 0)
     transferred_bytes = stats.get("transferred_bytes", 0)
@@ -1629,7 +1474,7 @@ def _sync_stats_table(title: str, stats: dict, elapsed: float) -> None:
 
 
 def cmd_push(remote: str) -> None:
-    """Push commits and the chunks they need to a remote."""
+    """Push new commits and their chunks to another repository."""
     import time
 
     repo_root = resolve_repo_root()
@@ -1679,10 +1524,7 @@ def cmd_push(remote: str) -> None:
 
 
 def cmd_pull(remote: str) -> None:
-    """Pull commits and their chunks from a remote.
-
-    Never touches the working tree; run ``blob checkout <hash>`` afterwards.
-    """
+    """Pull new commits and chunks. Files on disk are left alone."""
     import time
 
     repo_root = resolve_repo_root()

@@ -1,22 +1,9 @@
-"""Remote delta synchronization for blobtrack.
+"""Push and pull between two repositories on the filesystem.
 
-Design
-------
-Push and pull are both *delta* operations driven by commit history, not by
-scanning the object store:
-
-1. Compare the two sides' commit sets to find which commits the other side
-   is missing (oldest first, so parents always arrive before children).
-2. Ask the Merkle tree of the newest common commit for the content delta.
-   With CDC this is both exact and cheap -- inserting a chunk earlier in a
-   file shifts tree positions but not content, so a set-based diff sees the
-   shared chunks correctly where a positional walk would not.
-3. Transfer only the chunks in that delta, skipping anything the other side
-   already has.
-
-Transferring per-commit rather than per-store also means orphans never reach
-the remote, and a repository that has been garbage-collected locally still
-pushes cleanly.
+Both directions work from commit history: find the commits the other side is
+missing, work out which chunks they need, and copy only chunks the other side
+doesn't already have. There's no network transport or authentication; a
+remote is just a folder.
 """
 
 from __future__ import annotations
@@ -33,11 +20,9 @@ from .local_store import LocalStore
 
 
 def _tree_from_commit(commit: dict[str, Any] | None):
-    """Rebuild a MerkleNode from a commit row, or None if unavailable.
+    """Rebuild a commit's Merkle tree, or return None.
 
-    IndexDB hands back ``tree_data`` already json-decoded (a dict), while a row
-    fetched straight from a connection would still be a JSON string. Accept
-    both so callers do not have to care where the dict came from.
+    ``tree_data`` may be a decoded dict (from IndexDB) or a JSON string.
     """
     if not commit:
         return None
@@ -59,20 +44,11 @@ def _tree_from_commit(commit: dict[str, Any] | None):
 
 
 class RemoteSync:
-    """Delta push and pull between local and remote repositories.
-
-    Both remotes are plain directories containing a ``.blobtrack`` folder.
-    There is no network transport and no authentication; a "remote" is a
-    filesystem path you trust.
-    """
+    """Push and pull. A remote is any folder containing ``.blobtrack``."""
 
     @staticmethod
     def _resolve_remote_paths(remote_path: str | Path) -> tuple[Path, Path, Path]:
-        """Resolve (blobtrack_dir, objects_dir, db_path) for a remote path.
-
-        Accepts either a repository root or the ``.blobtrack`` directory
-        itself so callers can pass whichever they have.
-        """
+        """Return ``(blobtrack_dir, objects_dir, db_path)`` for a repo root or its ``.blobtrack``."""
         root = Path(remote_path)
         if root.name == ".blobtrack":
             bt_dir = root
@@ -85,24 +61,16 @@ class RemoteSync:
 
     @classmethod
     def init_remote(cls, remote_path: str | Path) -> tuple[LocalStore, IndexDB]:
-        """Create the remote layout and database if they do not exist yet."""
+        """Create the remote's folders and database if needed."""
         bt_dir, objects_dir, db_path = cls._resolve_remote_paths(remote_path)
         bt_dir.mkdir(parents=True, exist_ok=True)
         remote_store = LocalStore(objects_dir)
         remote_db = IndexDB(db_path)
         return remote_store, remote_db
 
-    # ------------------------------------------------------------------
-    # Shared delta logic
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _missing_commits(source_db: IndexDB, target_db: IndexDB) -> list[dict[str, Any]]:
-        """Commits present in source but absent from target, oldest first.
-
-        Returns commit dicts (without tree_data, which is re-fetched per
-        commit when needed to keep this scan cheap).
-        """
+        """Commits in source but not target, oldest first (without tree_data)."""
         target_hashes = {c["commit_hash"] for c in target_db.list_commits(include_tree=False)}
         missing = [
             c
@@ -114,12 +82,7 @@ class RemoteSync:
 
     @staticmethod
     def _newest_common_commit(source_db: IndexDB, target_db: IndexDB) -> dict[str, Any] | None:
-        """The most recent commit both sides have, used as the diff baseline.
-
-        Walks the source's own history newest-first and returns the first
-        commit the target also has. That guarantees a shared ancestor exists,
-        which is what makes a Merkle delta well defined.
-        """
+        """Newest commit present on both sides, or None."""
         target_hashes = {c["commit_hash"] for c in target_db.list_commits(include_tree=False)}
         if not target_hashes:
             return None
@@ -136,20 +99,11 @@ class RemoteSync:
         target_db: IndexDB,
         commits: list[dict[str, Any]],
     ) -> tuple[list[str], bool]:
-        """Which chunk hashes must cross the wire for these commits.
+        """Return ``(chunk_hashes, used_merkle_delta)`` for these commits.
 
-        Returns:
-            (chunk_hashes, used_merkle_delta)
-
-        When both sides share a common ancestor we ask the Merkle tree for the
-        content delta between that ancestor and the newest commit being
-        transferred. Otherwise (first sync, or unrelated histories) we fall
-        back to the union of the transferred commits' references, which is
-        correct but less selective.
-
-        Chunk order and multiplicity are preserved from the commit references:
-        reconstruction only needs "which bytes, in what order", and the
-        content-addressed store makes re-sending a duplicate pointless.
+        With a shared commit, this is the set diff between its tree and the
+        tree of the newest commit being sent. Without one (first sync), it's
+        every chunk the commits reference.
         """
         newest = commits[-1] if commits else None
         baseline = cls._newest_common_commit(source_db, target_db)
@@ -172,7 +126,7 @@ class RemoteSync:
 
     @staticmethod
     def _file_chunk_mappings(source_db: IndexDB, commit_hash: str) -> list[dict[str, Any]]:
-        """Chunk references for a commit, in the shape save_commit expects."""
+        """A commit's chunk refs, shaped for save_commit()."""
         return [
             {
                 "file_path": r["file_path"],
@@ -184,10 +138,6 @@ class RemoteSync:
             for r in source_db.get_commit_chunk_refs(commit_hash)
         ]
 
-    # ------------------------------------------------------------------
-    # Push
-    # ------------------------------------------------------------------
-
     @classmethod
     def push(
         cls,
@@ -197,18 +147,11 @@ class RemoteSync:
         delta_chunks: list[str] | None = None,
         commit_hash: str | None = None,
     ) -> dict[str, Any]:
-        """Push missing commits and their chunks to the remote.
+        """Copy commits and chunks the remote is missing. Creates the remote if needed.
 
-        Args:
-            remote_path: Remote repository path (created if absent).
-            local_store: Local chunk store.
-            local_db: Local index database. Without it only chunks transfer.
-            delta_chunks: Explicit chunk list, bypassing delta computation.
-            commit_hash: Push only this commit instead of every unsynced one.
-
-        Returns:
-            Stats dict with transferred_chunks, transferred_bytes,
-            skipped_chunks and commits_synced.
+        ``delta_chunks`` overrides which chunks are sent; ``commit_hash`` pushes
+        a single commit. Without ``local_db`` only chunks are copied. Returns a
+        stats dict.
         """
         remote_store, remote_db = cls.init_remote(remote_path)
 
@@ -227,7 +170,6 @@ class RemoteSync:
             else:
                 commits_to_sync = []
 
-            # 1. Decide what needs to move.
             if delta_chunks is not None:
                 candidate_hashes = list(delta_chunks)
                 used_merkle = False
@@ -236,14 +178,13 @@ class RemoteSync:
                     local_db, remote_db, commits_to_sync
                 )
             elif local_store is not None:
-                # No commit metadata available: fall back to a full store sync.
+                # No commit metadata: send the whole store.
                 candidate_hashes = local_store.list_chunks()
                 used_merkle = False
             else:
                 candidate_hashes = []
                 used_merkle = False
 
-            # 2. Move only what the remote is actually missing.
             for chunk_hash in candidate_hashes:
                 if remote_store.has_chunk(chunk_hash):
                     skipped_chunks += 1
@@ -268,7 +209,7 @@ class RemoteSync:
                         size_compressed=(meta or {}).get("size_compressed", len(chunk_data)),
                     )
 
-            # 3. Sync commit metadata oldest-first so parents precede children.
+            # Oldest first, so parents land before children.
             if commits_to_sync:
                 for commit in commits_to_sync:
                     c_hash = commit["commit_hash"]
@@ -297,10 +238,6 @@ class RemoteSync:
             "used_merkle_delta": used_merkle,
         }
 
-    # ------------------------------------------------------------------
-    # Pull
-    # ------------------------------------------------------------------
-
     @classmethod
     def pull(
         cls,
@@ -309,19 +246,10 @@ class RemoteSync:
         local_db: IndexDB | None = None,
         commit_hash: str | None = None,
     ) -> dict[str, Any]:
-        """Pull missing commits and their chunks from the remote.
+        """Copy commits and chunks we're missing from an existing remote.
 
-        Never touches the working tree -- run ``blob checkout <hash>`` after.
-
-        Args:
-            remote_path: Remote repository path. Must already exist.
-            local_store: Local chunk store.
-            local_db: Local index database.
-            commit_hash: Pull only this commit instead of every unsynced one.
-
-        Returns:
-            Stats dict with transferred_chunks, transferred_bytes,
-            skipped_chunks and commits_synced.
+        Doesn't touch the working tree. ``commit_hash`` pulls a single commit.
+        Returns a stats dict.
         """
         bt_dir, objects_dir, db_path = cls._resolve_remote_paths(remote_path)
         if not objects_dir.is_dir():
@@ -345,7 +273,6 @@ class RemoteSync:
             else:
                 commits_to_sync = []
 
-            # 1. Decide what needs to move.
             if commit_hash and remote_db is not None:
                 target_hashes = remote_db.get_commit_chunk_hashes(commit_hash)
             elif commits_to_sync:
@@ -355,7 +282,6 @@ class RemoteSync:
             else:
                 target_hashes = remote_store.list_chunks()
 
-            # 2. Move only what we are actually missing.
             for chunk_hash in target_hashes:
                 if local_store.has_chunk(chunk_hash):
                     skipped_chunks += 1
@@ -379,7 +305,7 @@ class RemoteSync:
                         size_compressed=(meta or {}).get("size_compressed", len(chunk_data)),
                     )
 
-            # 3. Sync commit metadata oldest-first so parents precede children.
+            # Oldest first, so parents land before children.
             if local_db is not None and commits_to_sync:
                 for commit in commits_to_sync:
                     c_hash = commit["commit_hash"]

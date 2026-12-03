@@ -1,14 +1,7 @@
-"""Content-integrity verification for stored chunks.
+"""Verify stored chunks.
 
-A blobtrack chunk is named by the SHA-256 of its **uncompressed** bytes, but
-what lands on disk is the zstd-compressed form. So the filename cannot be
-checked against the stored bytes directly -- verification has to decompress
-first and hash the result.
-
-Skipping that step means a truncated write, a bad sector or a mangled copy
-would go undetected until a user tried to restore a file and got garbage. The
-whole reason the store is content-addressed is so integrity is cheap to
-check, so we check it on every read that matters.
+Chunks are named by the SHA-256 of their uncompressed bytes but stored
+compressed, so checking one means decompressing it and hashing the result.
 """
 
 from __future__ import annotations
@@ -24,17 +17,7 @@ class ChunkIntegrityError(Exception):
 
 
 def verify_chunk_payload(compressed_data: bytes, expected_hash: str) -> None:
-    """Decompress a chunk and assert it hashes to ``expected_hash``.
-
-    Args:
-        compressed_data: The stored (zstd-compressed) chunk bytes.
-        expected_hash: The hash the chunk is named by, i.e. SHA-256 of the
-            uncompressed content.
-
-    Raises:
-        ChunkIntegrityError: the payload is corrupt, truncated, or does not
-            match the hash it is stored under.
-    """
+    """Raise ChunkIntegrityError unless the data decompresses to ``expected_hash``."""
     try:
         raw = decompress(compressed_data)
     except Exception as exc:
@@ -50,18 +33,13 @@ def verify_chunk_payload(compressed_data: bytes, expected_hash: str) -> None:
 
 
 def verify_stored_chunk(store, chunk_hash: str) -> None:
-    """Fetch a chunk from ``store`` and verify it. Raises on any problem."""
+    """Read a chunk from ``store`` and verify it."""
     data = store.retrieve_chunk(chunk_hash, verify=False)
     verify_chunk_payload(data, chunk_hash)
 
 
 def scan_chunks(store, chunk_hashes: Iterable[str]) -> tuple[list, list]:
-    """Verify many chunks, collecting failures instead of stopping at the first.
-
-    Returns:
-        (missing, corrupt) -- two lists of chunk hashes. Chunks that verify
-        cleanly appear in neither list.
-    """
+    """Verify every chunk and return ``(missing, corrupt)`` hash lists."""
     missing: list = []
     corrupt: list = []
 

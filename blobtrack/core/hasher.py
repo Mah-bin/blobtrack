@@ -18,15 +18,7 @@ class ProcessedChunk:
 
     @property
     def has_payload(self) -> bool:
-        """True when compressed_data carries real bytes.
-
-        An empty compressed_data is the documented sentinel used by
-        process_chunks(needs_payload=...) to mean "this chunk hashed fine but
-        was deliberately NOT compressed because the caller already has it
-        stored". zstd never produces zero-length output for non-empty input
-        and the chunker never emits empty chunks, so the sentinel is
-        unambiguous.
-        """
+        """False when compression was skipped via ``needs_payload``."""
         return bool(self.compressed_data)
 
     def __repr__(self) -> str:
@@ -60,8 +52,7 @@ def _process_single_chunk(chunk_data, needs_payload=None) -> ProcessedChunk:
     if needs_payload is None or needs_payload(chunk_hash):
         compressed = compress(chunk_data.data)
     else:
-        # Caller already stores this chunk - skip the (expensive) compression
-        # step entirely. Hashing is still performed, it is far cheaper.
+        # Caller already has this chunk; skip compressing it.
         compressed = b""
 
     return ProcessedChunk(
@@ -79,25 +70,11 @@ def process_chunks(
     max_workers: int = 8,
     needs_payload=None,
 ) -> Generator[ProcessedChunk, None, None]:
-    """Hash (and optionally compress) a chunk stream in bounded batches.
+    """Hash and compress chunks on a thread pool, yielding them in order.
 
-    Args:
-        chunk_stream: Iterable of ChunkData objects, e.g. from
-            blobtrack.core.chunker.chunk_file_streaming.
-        batch_size: Chunks buffered before dispatching to the thread pool.
-        max_workers: Thread pool size.
-        needs_payload: Optional callable taking a chunk hash and returning
-            True when the compressed bytes are actually wanted. When it
-            returns False the chunk is still hashed but left uncompressed
-            (ProcessedChunk.has_payload is False).
-
-            `blob add` passes None because it must persist every chunk.
-            `blob commit` passes `lambda h: not store.has_chunk(h)` so that
-            re-committing an unchanged repository costs one SHA-256 pass
-            instead of a full SHA-256 + zstd pass over the whole tree.
-
-    Yields:
-        ProcessedChunk objects strictly in input order.
+    Chunks are processed ``batch_size`` at a time to bound memory.
+    ``needs_payload``, if given, is called with each chunk hash; when it
+    returns False the chunk is hashed but not compressed.
     """
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         batch = []

@@ -1,21 +1,18 @@
-"""SQLite index database: metadata for files, commits, chunks and branches.
+"""The SQLite database in ``.blobtrack/index.db``.
 
-Schema
-------
-``files``          one row per tracked path (the staging area / manifest)
-``commits``        immutable commit metadata, including the serialized Merkle tree
-``chunks``         one row per chunk we have metadata for
-``chunk_refs``     which chunks, in which order, make up which file in which commit
-``refs``           branch names pointing at commits
-``config``         small key/value settings (currently which branch is checked out)
-``commit_parents`` full parent list, so merge commits with 2+ parents work
-``repo_meta``      the chunking format this repository was written with
+Tables:
+    files           currently tracked paths
+    commits         commit metadata and serialized Merkle tree
+    commit_parents  every parent of every commit (merges have two)
+    chunks          chunk sizes
+    chunk_refs      which chunks make up each file in each commit, in order
+    refs            branch heads
+    config          small settings, e.g. the current branch
+    repo_meta       chunker settings the repository was created with
+    chunk_cache     chunk boundaries keyed by whole-file hash
 
-``parent_hash`` on ``commits`` is kept as the *first* parent for backwards
-compatibility; ``commit_parents`` is authoritative when present.
-
-All tables are created with ``IF NOT EXISTS``, so opening a repository
-written by an older version transparently upgrades it.
+Tables are created with IF NOT EXISTS, so older repositories pick up new
+tables when opened.
 """
 
 from __future__ import annotations
@@ -33,16 +30,7 @@ HEAD_CONFIG_KEY = "HEAD"
 
 
 def chunker_signature() -> dict[str, Any]:
-    """The chunking parameters that determine a repository's on-disk layout.
-
-    Chunk boundaries are derived from the chunk size limits, so two
-    repositories created with different limits are **not** interchangeable:
-    the same input file yields different chunk hashes, and history written by
-    one cannot be verified against the other. Recording the signature lets us
-    refuse to operate on a mismatched repository instead of corrupting it.
-
-    Kept in a helper so the CLI and the database agree on the values.
-    """
+    """Chunker id and size limits. A repository only works with matching values."""
     from blobtrack.core.chunker import (
         AVG_CHUNK_SIZE,
         CHUNKER_ID,
@@ -59,26 +47,26 @@ def chunker_signature() -> dict[str, Any]:
 
 
 class FormatMismatchError(RuntimeError):
-    """Raised when a repository's chunking format differs from this build's."""
+    """The repository was created with different chunker settings."""
 
 
 def init_db(db_path: str | Path) -> IndexDB:
-    """Create (or open) the metadata database. Returns the IndexDB handle."""
+    """Open (creating if needed) the database at ``db_path``."""
     return IndexDB(db_path)
 
 
 def branch_ref_name(branch: str) -> str:
-    """Map a short branch name to its full ref name."""
+    """``"main"`` -> ``"refs/heads/main"``."""
     return branch if branch.startswith(BRANCH_PREFIX) else f"{BRANCH_PREFIX}{branch}"
 
 
 def short_branch_name(ref_name: str) -> str:
-    """Inverse of :func:`branch_ref_name`."""
+    """``"refs/heads/main"`` -> ``"main"``."""
     return ref_name[len(BRANCH_PREFIX) :] if ref_name.startswith(BRANCH_PREFIX) else ref_name
 
 
 class IndexDB:
-    """Metadata database manager using SQLite in WAL mode."""
+    """Access to the repository database."""
 
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
@@ -87,7 +75,7 @@ class IndexDB:
         self.init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """Create or reuse the connection with the pragmas we depend on."""
+        """Open the connection on first use (WAL, foreign keys on)."""
         if self._conn is None:
             self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
             self._conn.row_factory = sqlite3.Row
@@ -97,7 +85,7 @@ class IndexDB:
         return self._conn
 
     def init_db(self) -> None:
-        """Create tables and indices if they are missing. Idempotent."""
+        """Create any missing tables and indexes."""
         conn = self._get_connection()
         with conn:
             conn.executescript(
@@ -181,9 +169,7 @@ class IndexDB:
                 """
             )
 
-    # -------------------------------------------------------------------------
-    # Files Management
-    # -------------------------------------------------------------------------
+    # --- Files ---
 
     def register_file(
         self,
@@ -212,7 +198,7 @@ class IndexDB:
             )
 
     def get_file(self, path: str) -> dict[str, Any] | None:
-        """Tracking record for a specific file path."""
+        """Return the tracking record for ``path``, or None."""
         norm_path = str(Path(path).as_posix())
         conn = self._get_connection()
         cursor = conn.execute(
@@ -224,7 +210,7 @@ class IndexDB:
         return dict(row) if row else None
 
     def list_files(self, status: str | None = None) -> list[dict[str, Any]]:
-        """All tracked files, optionally filtered by status, sorted by path."""
+        """Return tracked files sorted by path, optionally filtered by status."""
         conn = self._get_connection()
         if status:
             cursor = conn.execute(
@@ -240,21 +226,14 @@ class IndexDB:
         return [dict(row) for row in cursor.fetchall()]
 
     def remove_file(self, path: str) -> bool:
-        """Stop tracking a file. Returns True if a row was removed.
-
-        This only removes the path from the staging manifest. Chunks already
-        referenced by existing commits are intentionally left alone; use
-        ``blob gc`` to reclaim unreferenced ones.
-        """
+        """Stop tracking ``path``. Commits that contain it are unaffected."""
         norm_path = str(Path(path).as_posix())
         conn = self._get_connection()
         with conn:
             cursor = conn.execute("DELETE FROM files WHERE path = ?;", (norm_path,))
             return cursor.rowcount > 0
 
-    # -------------------------------------------------------------------------
-    # Chunks Management
-    # -------------------------------------------------------------------------
+    # --- Chunks ---
 
     def record_chunk(
         self,
@@ -262,7 +241,7 @@ class IndexDB:
         size_uncompressed: int = 0,
         size_compressed: int = 0,
     ) -> None:
-        """Record chunk metadata (idempotent)."""
+        """Record a chunk's sizes. Does nothing if it's already recorded."""
         conn = self._get_connection()
         with conn:
             conn.execute(
@@ -274,7 +253,7 @@ class IndexDB:
             )
 
     def record_chunks(self, chunk_records: Iterable[dict[str, Any]]) -> None:
-        """Batch record chunk entries."""
+        """Record several chunks at once."""
         records = [
             (
                 r["chunk_hash"],
@@ -296,7 +275,7 @@ class IndexDB:
             )
 
     def get_chunk(self, chunk_hash: str) -> dict[str, Any] | None:
-        """Metadata for a single chunk."""
+        """Return one chunk's row, or None."""
         conn = self._get_connection()
         cursor = conn.execute(
             "SELECT chunk_hash, size_uncompressed, size_compressed, created_at "
@@ -307,7 +286,7 @@ class IndexDB:
         return dict(row) if row else None
 
     def list_chunks(self) -> list[dict[str, Any]]:
-        """Every recorded chunk."""
+        """Return every chunk row."""
         conn = self._get_connection()
         cursor = conn.execute(
             "SELECT chunk_hash, size_uncompressed, size_compressed, created_at FROM chunks;"
@@ -315,20 +294,19 @@ class IndexDB:
         return [dict(row) for row in cursor.fetchall()]
 
     def count_chunks(self) -> int:
-        """How many chunk rows exist."""
+        """Number of chunk rows."""
         conn = self._get_connection()
         return int(conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0])
 
     def count_commits(self) -> int:
-        """How many commits exist."""
+        """Number of commits."""
         conn = self._get_connection()
         return int(conn.execute("SELECT COUNT(*) FROM commits;").fetchone()[0])
 
     def get_latest_commit_commit_hash(self) -> str | None:
-        """Hash of the most recent commit anywhere, or None.
+        """Hash of the newest commit on any branch, or None.
 
-        Only used to seed a branch pointer on repositories that predate the
-        refs table. New commits always attach to the current branch.
+        Only a fallback for repositories created before branches existed.
         """
         conn = self._get_connection()
         row = conn.execute(
@@ -336,9 +314,7 @@ class IndexDB:
         ).fetchone()
         return row[0] if row and row[0] else None
 
-    # -------------------------------------------------------------------------
-    # Commits & References Management
-    # -------------------------------------------------------------------------
+    # --- Commits ---
 
     def save_commit(
         self,
@@ -352,21 +328,12 @@ class IndexDB:
         file_chunk_mappings: list[dict[str, Any]] | None = None,
         parents: list[str] | None = None,
     ) -> str:
-        """Atomically persist a commit and its chunk references.
+        """Save a commit, its chunk refs and its parents in one transaction.
 
-        Args:
-            commit_hash: Content-derived hash of this commit.
-            message: Human-readable commit message.
-            parent_hash: First parent. Kept for backwards compatibility; when
-                ``parents`` is given it is ignored in favour of ``parents[0]``.
-            parents: Full ordered parent list. Two entries produce a merge
-                commit.
-            file_chunk_mappings: One dict per chunk reference, carrying
-                file_path, chunk_hash, chunk_offset, chunk_length, chunk_order
-                and the compressed/uncompressed sizes.
-
-        Returns:
-            The commit hash.
+        ``file_chunk_mappings`` has one dict per chunk reference (file_path,
+        chunk_hash, chunk_offset, chunk_length, chunk_order, sizes).
+        ``parents`` takes precedence over ``parent_hash``; two parents make a
+        merge commit. Returns the commit hash.
         """
         if timestamp is None:
             timestamp = time.time()
@@ -385,7 +352,6 @@ class IndexDB:
 
         conn = self._get_connection()
         with conn:
-            # 1. The commit row itself.
             conn.execute(
                 """
                 INSERT INTO commits (
@@ -405,8 +371,7 @@ class IndexDB:
                 ),
             )
 
-            # 2. Chunk rows must exist before chunk_refs can reference them
-            #    (chunk_refs has a foreign key onto chunks).
+            # chunk_refs has a foreign key on chunks, so insert chunks first.
             chunk_entries: list[tuple] = []
             ref_entries: list[tuple] = []
             for idx, mapping in enumerate(file_chunk_mappings or []):
@@ -449,7 +414,6 @@ class IndexDB:
                     ref_entries,
                 )
 
-            # 3. Full parent list (merge support).
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO commit_parents (commit_hash, parent_hash, ordinal)
@@ -471,7 +435,7 @@ class IndexDB:
         return res
 
     def get_commit(self, commit_hash: str) -> dict[str, Any] | None:
-        """Commit metadata by hash."""
+        """Return a commit by hash, or None."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -486,7 +450,7 @@ class IndexDB:
         return self._row_to_commit(row) if row else None
 
     def get_latest_commit(self) -> dict[str, Any] | None:
-        """Most recently timestamped commit in the whole repository."""
+        """Return the newest commit on any branch, or None."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -503,15 +467,10 @@ class IndexDB:
     def list_commits(
         self, limit: int | None = None, include_tree: bool = True
     ) -> list[dict[str, Any]]:
-        """Commit history, newest first.
+        """Return commits newest first.
 
-        Args:
-            limit: Optional maximum number of rows.
-            include_tree: When False the (potentially multi-megabyte)
-                ``tree_data`` column is left out and ``tree_data`` is None.
-                Anything that only needs history for display should pass
-                False so it does not pay to parse every historical Merkle
-                tree.
+        Pass ``include_tree=False`` unless you need the Merkle trees; they can
+        be megabytes each.
         """
         conn = self._get_connection()
         columns = (
@@ -536,7 +495,7 @@ class IndexDB:
         return commits
 
     def get_commit_chunk_refs(self, commit_hash: str) -> list[dict[str, Any]]:
-        """Chunk references for a commit, ordered by file then chunk order."""
+        """Return a commit's chunk refs, ordered by file and position."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -551,7 +510,7 @@ class IndexDB:
         return [dict(row) for row in cursor.fetchall()]
 
     def get_file_chunks_for_commit(self, commit_hash: str, file_path: str) -> list[dict[str, Any]]:
-        """Ordered chunk list for one file inside one commit."""
+        """Return one file's chunks in a commit, in order."""
         norm_path = str(Path(file_path).as_posix())
         conn = self._get_connection()
         cursor = conn.execute(
@@ -570,7 +529,7 @@ class IndexDB:
         return [dict(row) for row in cursor.fetchall()]
 
     def get_commit_file_paths(self, commit_hash: str) -> list[str]:
-        """Distinct file paths present in a commit, sorted."""
+        """Return the paths in a commit, sorted."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -583,7 +542,7 @@ class IndexDB:
         return [row[0] for row in cursor.fetchall()]
 
     def get_commit_chunk_hashes(self, commit_hash: str) -> list[str]:
-        """Distinct chunk hashes referenced by a commit, in reference order."""
+        """Return the distinct chunk hashes a commit uses, in order."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -597,16 +556,10 @@ class IndexDB:
         )
         return [row[0] for row in cursor.fetchall()]
 
-    # -------------------------------------------------------------------------
-    # Parents & Ancestry
-    # -------------------------------------------------------------------------
+    # --- Ancestry ---
 
     def get_commit_parents(self, commit_hash: str) -> list[str]:
-        """Full ordered parent list for a commit.
-
-        Falls back to the legacy ``commits.parent_hash`` column for commits
-        created before ``commit_parents`` existed.
-        """
+        """Return a commit's parents, falling back to ``commits.parent_hash``."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -628,7 +581,7 @@ class IndexDB:
         return []
 
     def is_ancestor(self, ancestor_hash: str, descendant_hash: str) -> bool:
-        """True if ``ancestor_hash`` appears anywhere in ``descendant_hash``'s history."""
+        """Return True if ``ancestor_hash`` is in ``descendant_hash``'s history."""
         if not ancestor_hash or not descendant_hash:
             return False
         if ancestor_hash == descendant_hash:
@@ -648,7 +601,7 @@ class IndexDB:
         return False
 
     def get_history(self, commit_hash: str) -> list[str]:
-        """Commit hashes reachable from ``commit_hash``, newest first."""
+        """Return the hashes reachable from ``commit_hash``, newest first."""
         if not commit_hash:
             return []
         history: list[str] = []
@@ -665,18 +618,16 @@ class IndexDB:
         return history
 
     def delete_commit(self, commit_hash: str) -> bool:
-        """Delete a commit and cascade its chunk references and parents."""
+        """Delete a commit along with its chunk refs and parent rows."""
         conn = self._get_connection()
         with conn:
             cursor = conn.execute("DELETE FROM commits WHERE commit_hash = ?;", (commit_hash,))
             return cursor.rowcount > 0
 
-    # -------------------------------------------------------------------------
-    # Refs (branches) & Config
-    # -------------------------------------------------------------------------
+    # --- Branches and config ---
 
     def set_ref(self, ref_name: str, commit_hash: str | None) -> None:
-        """Point a ref at a commit (or clear it with None)."""
+        """Point a ref at a commit, or clear it with None."""
         conn = self._get_connection()
         with conn:
             if commit_hash is None:
@@ -694,7 +645,7 @@ class IndexDB:
                 )
 
     def get_ref(self, ref_name: str) -> str | None:
-        """Commit a ref points at, or None."""
+        """Return the commit a ref points at, or None."""
         conn = self._get_connection()
         row = conn.execute(
             "SELECT commit_hash FROM refs WHERE ref_name = ?;", (ref_name,)
@@ -702,7 +653,7 @@ class IndexDB:
         return row[0] if row and row[0] else None
 
     def list_refs(self, prefix: str | None = BRANCH_PREFIX) -> list[dict[str, Any]]:
-        """Refs, optionally filtered by prefix, sorted by name."""
+        """Return refs sorted by name, optionally filtered by prefix."""
         conn = self._get_connection()
         if prefix:
             cursor = conn.execute(
@@ -717,7 +668,7 @@ class IndexDB:
         return [dict(row) for row in cursor.fetchall()]
 
     def delete_ref(self, ref_name: str) -> bool:
-        """Remove a ref."""
+        """Delete a ref. Returns True if it existed."""
         conn = self._get_connection()
         with conn:
             cursor = conn.execute("DELETE FROM refs WHERE ref_name = ?;", (ref_name,))
@@ -740,7 +691,7 @@ class IndexDB:
         return row[0] if row and row[0] is not None else default
 
     def get_current_branch(self) -> str:
-        """Short name of the branch commits land on. Defaults to ``main``."""
+        """Return the current branch name (default ``main``)."""
         return self.get_config(HEAD_CONFIG_KEY, branch_ref_name(DEFAULT_BRANCH)) or (
             branch_ref_name(DEFAULT_BRANCH)
         )
@@ -755,18 +706,16 @@ class IndexDB:
         self.set_ref(branch_ref_name(branch), commit_hash)
 
     def list_branches(self) -> list[dict[str, Any]]:
-        """Branch refs as short-name dictionaries."""
+        """Return branches as ``{"name", "commit_hash"}`` dicts."""
         return [
             {"name": short_branch_name(r["ref_name"]), "commit_hash": r["commit_hash"]}
             for r in self.list_refs(BRANCH_PREFIX)
         ]
 
-    # -------------------------------------------------------------------------
-    # Repository format & chunk cache
-    # -------------------------------------------------------------------------
+    # --- Repository format ---
 
     def set_meta(self, key: str, value: str) -> None:
-        """Record a repository-level metadata value."""
+        """Set a ``repo_meta`` value."""
         conn = self._get_connection()
         with conn:
             conn.execute(
@@ -785,11 +734,7 @@ class IndexDB:
         return row[0] if row and row[0] is not None else default
 
     def record_format_signature(self, signature: dict[str, Any] | None = None) -> None:
-        """Stamp the repository with the chunking format it was created with.
-
-        Only ever written if absent, so re-opening an existing repository can
-        never silently re-stamp it with the current build's parameters.
-        """
+        """Store the chunker settings in ``repo_meta``."""
         if signature is None:
             signature = chunker_signature()
 
@@ -804,24 +749,15 @@ class IndexDB:
         self.set_meta("format_version", "1")
 
     def verify_format_signature(self) -> None:
-        """Confirm this repository is readable by the current build.
+        """Raise FormatMismatchError if the repository's chunker settings differ from ours.
 
-        A repository stores its own parameters. If they differ from ours, the
-        same file would chunk differently and its history could not be verified
-        or reconstructed, so we refuse rather than corrupt it.
-
-        Repositories with no recorded signature (written before this was
-        introduced) are adopted at the current settings, which is correct
-        because those builds always used these values.
-
-        Raises:
-            FormatMismatchError: on a genuine mismatch.
+        Repositories without recorded settings predate this check and always
+        used the current values, so they're stamped with them.
         """
         current = chunker_signature()
 
         recorded_id = self.get_meta("chunker_id")
         if recorded_id is None:
-            # Pre-guard repository: adopt current settings.
             self.record_format_signature(current)
             return
 
@@ -848,17 +784,12 @@ class IndexDB:
                 "matching blobtrack version, or re-initialise the repository."
             )
 
-    # Chunk-boundary cache -------------------------------------------------
-    # Content-defined chunking is deterministic: identical bytes always
-    # produce identical chunk boundaries. Keying boundaries on the whole-file
-    # SHA-256 therefore lets us skip the (very expensive) rolling-hash pass
-    # entirely for content we have already chunked.
+    # --- Chunk boundary cache ---
+    # Chunking is deterministic, so boundaries keyed by the whole-file hash let
+    # commit skip chunking for content it has seen before.
 
     def get_cached_chunks(self, file_hash: str) -> list[dict] | None:
-        """Chunk descriptors for a previously seen file, or None.
-
-        Each descriptor is ``{"hash": ..., "offset": ..., "length": ...}``.
-        """
+        """Return cached ``{"hash", "offset", "length"}`` dicts for a file hash, or None."""
         conn = self._get_connection()
         row = conn.execute(
             "SELECT chunk_hashes FROM chunk_cache WHERE file_hash = ?;",
@@ -880,7 +811,7 @@ class IndexDB:
         chunks: list[dict],
         file_size: int,
     ) -> None:
-        """Cache chunk boundaries for a file's content. Idempotent."""
+        """Cache the chunk boundaries for a file hash."""
         if not chunks:
             return
         payload = [
@@ -911,23 +842,21 @@ class IndexDB:
         return int(conn.execute("SELECT COUNT(*) FROM chunk_cache;").fetchone()[0])
 
     def clear_chunk_cache(self) -> int:
-        """Empty the chunk-boundary cache. Returns rows removed."""
+        """Empty the boundary cache. Returns the number of rows removed."""
         conn = self._get_connection()
         with conn:
             return conn.execute("DELETE FROM chunk_cache;").rowcount
 
-    # -------------------------------------------------------------------------
-    # Garbage Collection & Reference Counting
-    # -------------------------------------------------------------------------
+    # --- Garbage collection ---
 
     def get_active_chunk_hashes(self) -> set[str]:
-        """Chunk hashes referenced by any commit (all reachable history)."""
+        """Return every chunk hash used by any commit."""
         conn = self._get_connection()
         cursor = conn.execute("SELECT DISTINCT chunk_hash FROM chunk_refs;")
         return {row[0] for row in cursor.fetchall()}
 
     def get_orphan_chunks(self) -> list[str]:
-        """Recorded chunks that no commit references."""
+        """Return recorded chunks no commit uses."""
         conn = self._get_connection()
         cursor = conn.execute(
             """
@@ -940,7 +869,7 @@ class IndexDB:
         return [row[0] for row in cursor.fetchall()]
 
     def delete_chunk_records(self, chunk_hashes: Iterable[str]) -> int:
-        """Delete specific chunk rows. Idempotent."""
+        """Delete chunk rows. Returns the number removed."""
         hash_list = list(chunk_hashes)
         if not hash_list:
             return 0
@@ -953,9 +882,7 @@ class IndexDB:
             )
             return cursor.rowcount
 
-    # -------------------------------------------------------------------------
-    # Lifecycle & Cleanup
-    # -------------------------------------------------------------------------
+    # --- Connection ---
 
     def close(self) -> None:
         """Close the SQLite connection."""

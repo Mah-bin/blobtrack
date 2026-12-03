@@ -1,14 +1,7 @@
-"""
-core/merkle_tree.py
---------------------
-Merkle Tree construction and (de)serialization for blobtrack.
+"""Merkle trees over chunk hashes.
 
-A Merkle Tree lets us represent the entire fingerprint-state of a file as a
-single root hash. If two files (or two versions of the same file) produce
-the same root hash, they are guaranteed to be identical at the chunk level.
-If the root hashes differ, walking down the tree lets us prune away any
-subtree whose hash matches on both sides, so we only pay attention to the
-parts of the file that actually changed.
+A commit's tree covers every chunk of every tracked file, so its root hash
+identifies the exact state of the repository.
 """
 
 from __future__ import annotations
@@ -19,12 +12,7 @@ from typing import Any
 
 
 class MerkleNode:
-    """A single node in the Merkle Tree.
-
-    Leaf nodes correspond 1:1 with a chunk's SHA-256 fingerprint (as produced
-    by hasher.hash_bytes). Internal nodes are the hash of their two children's
-    hashes concatenated together.
-    """
+    """A tree node. Leaves hold a chunk hash; internal nodes hash their children."""
 
     __slots__ = ("hash", "left", "right", "is_leaf")
 
@@ -51,40 +39,26 @@ class MerkleNode:
 
 
 def _combine_hashes(left_hash: str, right_hash: str) -> str:
-    """Hash two child hashes together to produce their parent's hash."""
+    """Parent hash: SHA-256 of the two child hashes concatenated."""
     combined = (left_hash + right_hash).encode("utf-8")
     return hashlib.sha256(combined).hexdigest()
 
 
 def build_tree(chunk_hashes: list[str]) -> MerkleNode | None:
-    """Build a Merkle Tree bottom-up from an ordered list of chunk fingerprints.
+    """Build a tree from chunk hashes in order and return its root.
 
-    Args:
-        chunk_hashes: SHA-256 hex digests, one per chunk, in file order
-                      (as produced by Member 2's chunker + hasher).
-
-    Returns:
-        The root MerkleNode, or None if chunk_hashes is empty.
-
-    Notes:
-        If a level has an odd number of nodes, the leftover node is carried
-        up untouched to the next level instead of being paired with a copy
-        of itself. (Duplicating the node object would make its chunk hash
-        appear twice in collect_leaf_hashes(), silently corrupting the
-        chunk list -- so we promote it instead, which keeps every chunk
-        hash represented exactly once no matter how the tree balances.)
+    Returns None for an empty list. On levels with an odd number of nodes the
+    last node is carried up unchanged; pairing it with a copy of itself would
+    make its chunk appear twice in collect_leaf_hashes().
     """
     if not chunk_hashes:
         return None
 
-    # Level 0: leaves, one per chunk, in file order.
     level: list[MerkleNode] = [MerkleNode(hash_val=h, is_leaf=True) for h in chunk_hashes]
 
-    # A single-chunk file is its own root.
     if len(level) == 1:
         return level[0]
 
-    # Repeatedly pair nodes until only the root remains.
     while len(level) > 1:
         next_level: list[MerkleNode] = []
         i = 0
@@ -95,7 +69,7 @@ def build_tree(chunk_hashes: list[str]) -> MerkleNode | None:
                 next_level.append(MerkleNode(hash_val=parent_hash, left=left, right=right))
                 i += 2
             else:
-                # Odd one out: promote it unchanged rather than duplicating it.
+                # Odd one out: carry it up as is.
                 next_level.append(level[i])
                 i += 1
         level = next_level
@@ -104,7 +78,7 @@ def build_tree(chunk_hashes: list[str]) -> MerkleNode | None:
 
 
 def serialize_tree(root: MerkleNode | None) -> str:
-    """Serialize a Merkle Tree to a JSON string for storage on disk."""
+    """Serialize a tree to JSON."""
 
     def _to_dict(node: MerkleNode | None) -> dict[str, Any] | None:
         if node is None:
@@ -120,7 +94,7 @@ def serialize_tree(root: MerkleNode | None) -> str:
 
 
 def deserialize_tree(data: str) -> MerkleNode | None:
-    """Reconstruct a Merkle Tree from a JSON string produced by serialize_tree()."""
+    """Rebuild a tree from serialize_tree() output."""
 
     def _from_dict(d: dict[str, Any] | None) -> MerkleNode | None:
         if d is None:
@@ -136,7 +110,7 @@ def deserialize_tree(data: str) -> MerkleNode | None:
 
 
 def collect_leaf_hashes(root: MerkleNode | None) -> list[str]:
-    """Return every leaf (chunk) hash under this node, left-to-right in order."""
+    """Return the chunk hashes under ``root``, left to right."""
     if root is None:
         return []
     if root.is_leaf:

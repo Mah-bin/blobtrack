@@ -1,41 +1,13 @@
-"""Content-Defined Chunking (CDC) engine.
+"""Content-defined chunking (FastCDC).
 
-Slices a file into variable-sized chunks whose boundaries are decided by the
-*data* (a rolling hash) rather than by position. That property is the whole
-point: inserting one byte near the start of a 20 GB file only rewrites the
-chunk boundaries around the insertion, so every other chunk keeps its
-SHA-256 and stays deduplicated.
+Chunk boundaries come from a rolling hash over the data, so inserting bytes
+only changes the chunks around the insertion. The size limits below decide
+every chunk hash in a repository; they're recorded in ``repo_meta`` and
+checked when a repository is opened.
 
-Chunk size limits
------------------
-min 512 KB  stops us producing millions of tiny chunks
-avg 2 MB    the target for most chunks
-max 8 MB    stops one chunk from ballooning
-
-These three values determine every chunk boundary, and therefore every chunk
-hash, in a repository. Changing them makes existing repositories unreadable,
-which is why they are recorded in ``repo_meta`` and checked on every open.
-
-Backends
---------
-The rolling hash is a sequential prefix recurrence: byte *n*'s hash depends on
-bytes *n-1, n-2, ...*. That cannot be vectorized, so the only way to make it
-fast is to run it in compiled code. Three backends, tried in order:
-
-``numba``
-    JIT-compiled from the same algorithm. Requires the optional ``speed``
-    extra (``pip install blobtrack[speed]``). Fastest to get working, and
-    produces byte-identical boundaries.
-``cython``
-    The compiled accelerator that ships with fastcdc on interpreters where its
-    wheel is available.
-``python``
-    fastcdc's own pure-Python implementation. Always available; correct but
-    roughly two orders of magnitude slower.
-
-All three must produce identical chunk boundaries, and
-``tests/test_chunker.py`` asserts that they do. The backend is exposed as
-:data:`CDC_BACKEND` so the CLI can report it and warn when it is slow.
+The rolling hash runs on the fastest available backend: numba (the ``speed``
+extra), fastcdc's compiled module, or fastcdc's pure-Python code.
+``CDC_BACKEND`` names the active one.
 """
 
 import contextlib
@@ -45,11 +17,8 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-# fastcdc prints "Running in pure python mode (slow)" to stdout at import time
-# when its compiled accelerator is unavailable. That message is misleading
-# once we have a faster backend of our own, and it pollutes the output of
-# commands that never chunk anything, so it is suppressed here and replaced by
-# our own report (see backend_description / the CLI warning).
+# fastcdc prints a "pure python mode" notice on import. Hide it; the CLI
+# reports the backend itself.
 with contextlib.redirect_stdout(io.StringIO()):
     from fastcdc import fastcdc
 
@@ -57,8 +26,8 @@ MIN_CHUNK_SIZE = 512 * 1024
 AVG_CHUNK_SIZE = 2 * 1024 * 1024
 MAX_CHUNK_SIZE = 8 * 1024 * 1024
 
-# Identifies the chunking algorithm and its parameters. Bump only for an
-# intentional format change, and expect existing repositories to stop opening.
+# Changing this (or the sizes above) is a format change: old repositories
+# will refuse to open.
 CHUNKER_ID = "gear-cdc-v1"
 
 
@@ -78,10 +47,6 @@ class ChunkData:
         )
 
 
-# ---------------------------------------------------------------------------
-# Backend selection
-# ---------------------------------------------------------------------------
-
 _NUMBA_OFFSET_FUNC = None
 _NUMBA_CACHE: dict = {}
 
@@ -97,12 +62,9 @@ def _detect_cython_backend() -> bool:
 
 
 def _try_numba():
-    """Return a compiled ``cdc_offset``, or None if numba is unavailable.
+    """Compile fastcdc's ``cdc_offset`` loop with numba, or return None.
 
-    The numba implementation is a direct transliteration of fastcdc's pure
-    Python ``cdc_offset`` below, so boundaries are identical. It is guarded
-    defensively: any failure at import or compile time returns None and we
-    fall back rather than break the caller.
+    Any import or compile failure returns None so we fall back quietly.
     """
     global _NUMBA_OFFSET_FUNC
     if _NUMBA_OFFSET_FUNC is not None:
@@ -138,8 +100,7 @@ def _try_numba():
                 i += 1
             return i
 
-        # Compile once with representative arguments; the result is cached on
-        # disk by numba so subsequent processes skip this step.
+        # Warm up the JIT; numba caches the result on disk.
         _offset(np.zeros(4096, dtype=np.uint8), 512, 2048, 1024, 0, 0)
 
         _NUMBA_OFFSET_FUNC = _offset
@@ -149,7 +110,7 @@ def _try_numba():
 
 
 def _select_backend() -> tuple:
-    """Pick the fastest available backend. Returns (name, cdc_offset_callable)."""
+    """Return ``(name, offset_func)`` for the fastest available backend."""
     if os.environ.get("BLOBTRACK_DISABLE_NUMBA"):
         pass
     else:
@@ -168,7 +129,7 @@ CDC_IS_NATIVE = CDC_BACKEND == "cython"
 
 
 def backend_description() -> str:
-    """Human-readable backend status, for `blob --version` and warnings."""
+    """Backend name for ``blob --version`` and the slow-backend warning."""
     if CDC_BACKEND == "numba":
         return "numba (JIT compiled)"
     if CDC_BACKEND == "cython":
@@ -199,14 +160,12 @@ def _iter_cdc_chunks(
 ) -> Iterator:
     """Yield (offset, length) pairs for a file using the active backend."""
     if _NUMBA_OFFSET_FUNC is None:
-        # fastcdc handles both the compiled and pure-Python paths.
         for chunk in fastcdc(
             filepath, min_size=min_size, avg_size=avg_size, max_size=max_size
         ):
             yield chunk.offset, chunk.length
         return
 
-    # numba path: same algorithm, compiled.
     import numpy as np
 
     with open(filepath, "rb") as handle:
@@ -218,7 +177,7 @@ def _iter_cdc_chunks(
     mask_s = 2 ** (bits + 1) - 1
     mask_l = 2 ** (bits - 1) - 1
 
-    # Stream in windows so peak memory stays bounded regardless of file size.
+    # Read in windows to keep memory bounded.
     WINDOW = 64 * 1024 * 1024
     position = 0
 
@@ -250,31 +209,18 @@ def chunk_offsets(
     avg_size: int = AVG_CHUNK_SIZE,
     max_size: int = MAX_CHUNK_SIZE,
 ) -> list:
-    """Chunk boundaries only, as a list of ``(offset, length)``.
-
-    Useful when the caller already has the file content in hand (as
-    :func:`chunk_file_streaming` does) and only needs to know where the
-    boundaries fall.
-    """
+    """Return chunk boundaries as a list of ``(offset, length)``."""
     return list(_iter_cdc_chunks(filepath, min_size, avg_size, max_size))
 
 
 def chunk_file_streaming(filepath: str) -> Iterator[ChunkData]:
-    """Yield ChunkData for every chunk of ``filepath``, in file order.
+    """Yield a ChunkData for each chunk of ``filepath``, in order.
 
-    Keeps a single file handle open for the whole run and holds at most one
-    chunk's worth of bytes in memory at a time, so a 500 GB file costs the
-    same RAM as a 500 KB file.
+    Only one chunk is held in memory at a time. Files no larger than
+    MIN_CHUNK_SIZE are a single chunk, which is what CDC would produce anyway,
+    so the rolling hash is skipped for them.
 
-    A file no larger than ``min_size`` yields exactly one chunk without
-    invoking the rolling hash at all. That is not an approximation: when
-    ``size <= min_size`` the scan loop returns immediately, so the result is
-    byte-identical to running the full algorithm. It matters because repos of
-    many small files would otherwise pay the full per-byte cost for nothing.
-
-    Raises:
-        FileNotFoundError: file does not exist.
-        ValueError: file is empty (there is nothing to fingerprint).
+    Raises FileNotFoundError for a missing file and ValueError for an empty one.
     """
     if not os.path.exists(filepath):
         raise FileNotFoundError(f"File not found: {filepath}")
@@ -302,14 +248,14 @@ def chunk_file_streaming(filepath: str) -> Iterator[ChunkData]:
 
 
 def read_chunk_at(filepath: str, offset: int, length: int) -> bytes:
-    """Read a specific byte range from a file on disk."""
+    """Read ``length`` bytes starting at ``offset``."""
     with open(filepath, "rb") as handle:
         handle.seek(offset)
         return handle.read(length)
 
 
 def get_file_info(filepath: str) -> dict:
-    """Basic metadata about a file, before chunking."""
+    """Return name, absolute path and size of a file."""
     file_size = os.path.getsize(filepath)
     return {
         "filename": os.path.basename(filepath),

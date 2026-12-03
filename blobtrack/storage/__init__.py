@@ -1,10 +1,4 @@
-"""BlobTrack — Storage subsystem.
-
-* :mod:`blobtrack.storage.paths`   — path normalization and containment rules
-* :mod:`blobtrack.storage.local_store` — content-addressed object store
-* :mod:`blobtrack.storage.index_db`    — SQLite metadata, commits, refs
-* :mod:`blobtrack.storage.remote_sync` — delta push/pull
-"""
+"""Object store, metadata database, path handling and push/pull."""
 
 from .index_db import (
     DEFAULT_BRANCH,

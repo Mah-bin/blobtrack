@@ -1,39 +1,16 @@
-"""
-core/differ.py
----------------
-Delta diffing between two Merkle Trees.
-
-Given the Merkle Tree of a file's previous commit and the tree of its current
-state, these functions tell the rest of the system exactly which chunks are
-new, which are gone, and which are unchanged -- so storage/remote_sync.py
-only has to push/pull the handful of chunks that actually changed.
-"""
+"""Compare two Merkle trees to find added, removed and unchanged chunks."""
 
 from .merkle_tree import MerkleNode, collect_leaf_hashes
 
 
 def compute_delta(old_tree: MerkleNode | None, new_tree: MerkleNode | None) -> dict[str, list[str]]:
-    """Top-down structural diff between two Merkle Trees.
+    """Positional diff: walk both trees together, skipping matching subtrees.
 
-    Walks both trees in lockstep, position by position. Whenever the hash at
-    the current position matches on both sides, the whole subtree is pruned
-    (a matching hash proves every chunk underneath is identical) -- this is
-    what makes diffing a 20GB file fast: we only ever look at the branches
-    that actually changed.
+    Returns ``{"added": [...], "removed": [...], "unchanged": [...]}``.
 
-    Returns:
-        {"added": [...], "removed": [...], "unchanged": [...]}
-        Each list holds chunk hashes (hex digests).
-
-    Caveat:
-        This positional walk assumes the two trees have roughly the same
-        shape, which holds for most in-place edits (e.g. re-encoding a few
-        seconds in the middle of a video). If chunks are inserted or removed
-        in a way that shifts everything after them, a positional comparison
-        can under-count how much content is actually shared, since a chunk
-        that didn't change can still land in a different tree position.
-        For that scenario use compute_delta_by_set() instead, which is exact
-        because it compares chunk *content* rather than position.
+    Only accurate when both trees have the same shape. An inserted chunk shifts
+    everything after it and makes those chunks look changed, so the commands
+    use compute_delta_by_set() instead.
     """
     added: list[str] = []
     removed: list[str] = []
@@ -51,20 +28,17 @@ def compute_delta(old_tree: MerkleNode | None, new_tree: MerkleNode | None) -> d
             removed.extend(collect_leaf_hashes(old_node))
             return
 
-        # Same hash at this position -> entire subtree is identical, prune.
+        # Same hash means the whole subtree is identical.
         if old_node.hash == new_node.hash:
             unchanged.extend(collect_leaf_hashes(new_node))
             return
 
-        # Hashes differ. If either side is a leaf, we've hit bottom: this
-        # exact chunk slot was replaced by a different chunk.
+        # Reached a leaf: this chunk was replaced.
         if old_node.is_leaf or new_node.is_leaf:
             removed.append(old_node.hash)
             added.append(new_node.hash)
             return
 
-        # Both internal nodes, different hashes -> recurse to find exactly
-        # what changed underneath.
         _walk(old_node.left, new_node.left)
         _walk(old_node.right, new_node.right)
 
@@ -75,19 +49,11 @@ def compute_delta(old_tree: MerkleNode | None, new_tree: MerkleNode | None) -> d
 def compute_delta_by_set(
     old_tree: MerkleNode | None, new_tree: MerkleNode | None
 ) -> dict[str, list[str]]:
-    """Content-based (position-independent) diff between two Merkle Trees.
+    """Diff two trees by comparing their sets of leaf hashes.
 
-    Collects the full set of leaf hashes on each side and compares them with
-    set arithmetic instead of walking the trees in lockstep. This is the
-    version that should actually drive push()/pull() in remote_sync.py:
-    content-defined chunking means a chunk can shift position in the tree
-    (e.g. something was inserted earlier in the file) without its own
-    content changing at all. A positional walk would wrongly flag every
-    chunk after the insertion point as "changed"; set comparison correctly
-    recognizes them as already-stored content that never needs re-uploading.
-
-    Returns:
-        {"added": [...], "removed": [...], "unchanged": [...]}
+    Ignores position, so chunks that moved because of an insertion count as
+    unchanged. Used by commit, push and pull. Returns sorted lists under
+    ``"added"``, ``"removed"`` and ``"unchanged"``.
     """
     old_hashes: set[str] = set(collect_leaf_hashes(old_tree))
     new_hashes: set[str] = set(collect_leaf_hashes(new_tree))

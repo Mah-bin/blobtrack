@@ -1,28 +1,9 @@
-"""Local chunk object store for blobtrack.
+"""Chunk store under ``.blobtrack/objects/``.
 
-Layout on disk
---------------
-Chunks are named by the SHA-256 of their *uncompressed* bytes and live at::
-
-    .blobtrack/objects/<first 2 hex chars>/<full 64-char hash>
-
-The two-character fan-out keeps any single directory well under the limit
-most filesystems impose on entries per directory, which matters once a repo
-holds tens of thousands of chunks.
-
-Legacy flat layout
-------------------
-Releases before the fan-out change stored chunks directly at
-``.blobtrack/objects/<hash>``. Every read path here transparently falls back
-to that location so older repositories keep working; :meth:`migrate_layout`
-consolidates them into the canonical fan-out. Writes always use the
-canonical layout.
-
-Integrity
----------
-:meth:`retrieve_chunk` verifies the SHA-256 of the bytes it hands back
-against the hash it was asked for, by default. A chunk whose name is its own
-content hash is only trustworthy if somebody actually checks it.
+Chunks are stored zstd-compressed at ``objects/<first 2 hex>/<hash>``, named
+by the SHA-256 of their uncompressed bytes. Older repositories kept chunks
+directly in ``objects/``; reads fall back to that location and
+migrate_layout() moves them over.
 """
 
 from __future__ import annotations
@@ -36,7 +17,7 @@ from blobtrack.core.integrity import ChunkIntegrityError
 
 
 class LocalStore:
-    """Stores and retrieves compressed chunk objects on the local filesystem."""
+    """Reads and writes compressed chunks on disk."""
 
     def __init__(self, objects_dir: str | Path):
         self.objects_dir = Path(objects_dir)
@@ -44,28 +25,20 @@ class LocalStore:
         self.init_store()
 
     def init_store(self) -> None:
-        """Create the objects and temp directories if they do not exist."""
+        """Create ``objects/`` and ``objects/.tmp/`` if missing."""
         self.objects_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    # ------------------------------------------------------------------
-    # Path resolution
-    # ------------------------------------------------------------------
-
     def get_chunk_path(self, chunk_hash: str) -> Path:
-        """Canonical on-disk path for a chunk (two-character fan-out)."""
+        """Path a chunk is written to."""
         return self.objects_dir / chunk_hash[:2] / chunk_hash
 
     def get_legacy_chunk_path(self, chunk_hash: str) -> Path:
-        """Pre-fan-out flat path for a chunk."""
+        """Path used by older repositories."""
         return self.objects_dir / chunk_hash
 
     def resolve_chunk_path(self, chunk_hash: str) -> Path | None:
-        """Return the existing path for a chunk, or None.
-
-        Prefers the canonical fan-out location and falls back to the legacy
-        flat location so repositories written by older versions stay usable.
-        """
+        """Return where a chunk is stored (new layout first, then old), or None."""
         canonical = self.get_chunk_path(chunk_hash)
         if canonical.is_file():
             return canonical
@@ -74,24 +47,15 @@ class LocalStore:
             return legacy
         return None
 
-    # ------------------------------------------------------------------
-    # Chunk lifecycle
-    # ------------------------------------------------------------------
-
     def has_chunk(self, chunk_hash: str) -> bool:
-        """O(1)-ish deduplication check. True if the chunk exists in either layout."""
+        """Return True if the chunk is stored."""
         return self.resolve_chunk_path(chunk_hash) is not None
 
     def store_chunk(self, chunk_hash: str, data: bytes) -> bool:
-        """Persist a chunk atomically.
+        """Write a chunk unless it's already stored. Returns True if written.
 
-        Returns:
-            True if this call wrote new bytes, False if the chunk was already
-            present (deduplicated) in either the canonical or legacy layout.
-
-        Writes go to a temp file in ``objects/.tmp``, are fsync'd, then moved
-        into place with a single rename so a crash can never leave a
-        half-written chunk visible to a reader.
+        The data goes to a temp file, is fsynced, then renamed into place, so a
+        crash never leaves a partial chunk under a real name.
         """
         if self.has_chunk(chunk_hash):
             return False
@@ -119,22 +83,12 @@ class LocalStore:
             raise
 
     def retrieve_chunk(self, chunk_hash: str, verify: bool = False) -> bytes:
-        """Read a chunk's stored (compressed) bytes.
+        """Return a chunk's stored (compressed) bytes.
 
-        Args:
-            chunk_hash: Hash the chunk is named by.
-            verify: When True, the payload is decompressed and checked against
-                ``chunk_hash`` before being returned.
-
-                Note this is off by default because the check requires
-                decompressing the chunk, which is far more expensive than the
-                read itself. Callers that are about to hand bytes to a user
-                (``checkout``) or across a trust boundary (``push``/``pull``)
-                should enable it.
-
-        Raises:
-            FileNotFoundError: chunk is absent in both layouts.
-            ChunkIntegrityError: ``verify`` is True and the payload is corrupt.
+        With ``verify=True`` the chunk is decompressed and checked against its
+        hash first, raising ChunkIntegrityError on a mismatch. That costs a
+        full decompression, so it's off by default. Raises FileNotFoundError if
+        the chunk isn't stored.
         """
         chunk_path = self.resolve_chunk_path(chunk_hash)
         if chunk_path is None:
@@ -153,7 +107,7 @@ class LocalStore:
         return data
 
     def verify_chunk(self, chunk_hash: str) -> bool:
-        """True if the chunk exists and its payload matches ``chunk_hash``."""
+        """Return True if the chunk exists and matches its hash."""
         try:
             self.retrieve_chunk(chunk_hash, verify=True)
             return True
@@ -161,7 +115,7 @@ class LocalStore:
             return False
 
     def delete_chunk(self, chunk_hash: str) -> bool:
-        """Delete a chunk from either layout. True if something was removed."""
+        """Delete a chunk. Returns True if something was removed."""
         chunk_path = self.resolve_chunk_path(chunk_hash)
         if chunk_path is None:
             return False
@@ -172,12 +126,7 @@ class LocalStore:
             return False
 
     def list_chunks(self) -> list[str]:
-        """Every chunk hash currently stored, in either layout.
-
-        Scans the fan-out subdirectories *and* any flat files left behind by
-        older versions, so a partially migrated repo still reports a complete
-        picture rather than silently hiding chunks.
-        """
+        """Return every stored chunk hash, in both layouts."""
         if not self.objects_dir.is_dir():
             return []
 
@@ -187,28 +136,23 @@ class LocalStore:
             if entry.name.startswith("."):
                 continue
             if entry.is_dir():
-                # Fan-out bucket: exactly two hex characters.
                 if len(entry.name) == 2:
                     hashes.extend(child.name for child in entry.iterdir() if child.is_file())
             elif entry.is_file():
-                # Legacy flat chunk.
+                # Old flat layout.
                 hashes.append(entry.name)
 
         return hashes
 
     def get_chunk_size(self, chunk_hash: str) -> int:
-        """On-disk size of a stored chunk."""
+        """Return a chunk's size on disk."""
         chunk_path = self.resolve_chunk_path(chunk_hash)
         if chunk_path is None:
             raise FileNotFoundError(f"Chunk '{chunk_hash}' not found.")
         return chunk_path.stat().st_size
 
     def garbage_collect(self, active_hashes: set[str]) -> tuple[int, int]:
-        """Delete stored chunks not referenced by any commit.
-
-        Returns:
-            (deleted_count, freed_bytes)
-        """
+        """Delete chunks not in ``active_hashes``. Returns ``(deleted, bytes_freed)``."""
         deleted_count = 0
         freed_bytes = 0
 
@@ -228,18 +172,10 @@ class LocalStore:
 
         return deleted_count, freed_bytes
 
-    # ------------------------------------------------------------------
-    # Maintenance
-    # ------------------------------------------------------------------
-
     def migrate_layout(self) -> tuple[int, int]:
-        """Move legacy flat chunks into the canonical fan-out layout.
+        """Move old flat-layout chunks into subfolders. Returns ``(moved, bytes)``.
 
-        Safe to run repeatedly and safe to interrupt: chunks are moved with
-        os.replace, so a chunk is never absent from both layouts.
-
-        Returns:
-            (migrated_count, bytes_moved)
+        Uses os.replace, so it's safe to interrupt and re-run.
         """
         if not self.objects_dir.is_dir():
             return (0, 0)
@@ -254,7 +190,7 @@ class LocalStore:
             chunk_hash = entry.name
             canonical = self.get_chunk_path(chunk_hash)
             if canonical.is_file():
-                # Already present canonically; the flat copy is redundant.
+                # Already in the new layout; drop the old copy.
                 try:
                     size = entry.stat().st_size
                     entry.unlink()

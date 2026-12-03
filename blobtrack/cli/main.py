@@ -1,8 +1,4 @@
-"""blob CLI entry point - argparse front door.
-
-    The primary command is ``blob``; ``blobtrack`` is kept as an alias so existing
-scripts keep working.
-"""
+"""Entry point for the ``blob`` command (``blobtrack`` is an alias)."""
 
 import argparse
 import sys
@@ -21,9 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     def _version() -> str:
-        # Report the active chunking backend: it is the single biggest factor
-        # in how fast large files can be added, so a user diagnosing slowness
-        # should be able to see it without reading the source.
+        # Include the chunking backend; it decides how fast large files are.
         from blobtrack.core.chunker import backend_description
 
         return f"blob {__version__} (chunking: {backend_description()})"
@@ -77,8 +71,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    # Say so once, up front, if chunking will be slow. Commands that never
-    # touch a file should stay silent about it.
     _warn_backend_once()
 
     parser = build_parser()
