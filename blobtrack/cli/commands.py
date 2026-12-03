@@ -7,32 +7,25 @@ with Rich markup disabled so names like ``a[/]b`` print as-is.
 
 from __future__ import annotations
 
+import getpass
+import hashlib
 import pathlib
 import shutil
 import sys
 from collections import defaultdict
 
-try:
-    from rich.console import Console
-    from rich.progress import (
-        BarColumn,
-        Progress,
-        SpinnerColumn,
-        TaskProgressColumn,
-        TextColumn,
-        TimeElapsedColumn,
-        TimeRemainingColumn,
-    )
-    from rich.table import Table
-
-    console = Console()
-    error_console = Console(stderr=True)
-    HAS_RICH = True
-except ImportError:  # pragma: no cover - exercised only without rich
-    console = None
-    error_console = None
-    Table = None
-    HAS_RICH = False
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    Progress,
+    SpinnerColumn,
+    TaskProgressColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Table
+from rich.text import Text
 
 from blobtrack.core.merkle_tree import deserialize_tree, serialize_tree
 from blobtrack.storage.index_db import (
@@ -50,31 +43,25 @@ from blobtrack.storage.paths import (
     to_repo_relative,
 )
 
+console = Console()
+error_console = Console(stderr=True)
+
 # --- Output helpers ---
 
 
 def _print_success(msg: str) -> None:
     """Print a success line to stdout."""
-    if HAS_RICH and console:
-        console.print(msg, markup=False, highlight=False)
-    else:
-        print(msg)
+    console.print(msg, markup=False, highlight=False)
 
 
 def _print_error(msg: str) -> None:
     """Print an error to stderr."""
-    if HAS_RICH and error_console:
-        error_console.print(f"Error: {msg}", markup=False, highlight=False)
-    else:
-        print(f"Error: {msg}", file=sys.stderr)
+    error_console.print(f"Error: {msg}", markup=False, highlight=False)
 
 
 def _print_plain(msg: str, style: str = "") -> None:
     """Print a plain or dimmed line to stdout."""
-    if HAS_RICH and console:
-        console.print(msg, style=style, markup=False, highlight=False)
-    else:
-        print(msg)
+    console.print(msg, style=style, markup=False, highlight=False)
 
 
 def _fail(msg: str) -> None:
@@ -119,9 +106,12 @@ def _warn_backend_once() -> None:
 # --- Repository plumbing ---
 
 
-def _find_repo_root(start: pathlib.Path | None = None) -> pathlib.Path | None:
-    """Alias for resolve_repo_root, kept for older callers."""
-    return resolve_repo_root(start)
+def _current_user() -> str | None:
+    """OS login name for the commit author, or None if it can't be found."""
+    try:
+        return getpass.getuser()
+    except Exception:
+        return None
 
 
 def _open_repo_storage(
@@ -184,10 +174,9 @@ def cmd_init(cwd: pathlib.Path | None = None) -> None:
         _fail(f"not a directory: {base}")
 
     objects_dir = blobtrack_dir / "objects"
-    commits_dir = blobtrack_dir / "commits"
 
     try:
-        for directory in (blobtrack_dir, objects_dir, commits_dir):
+        for directory in (blobtrack_dir, objects_dir):
             directory.mkdir(mode=0o700, exist_ok=False)
             try:
                 directory.chmod(0o700)
@@ -195,9 +184,6 @@ def cmd_init(cwd: pathlib.Path | None = None) -> None:
                 pass
 
         from blobtrack.storage.index_db import IndexDB
-
-        # Before anything imports fastcdc, so its own banner stays hidden.
-        _warn_backend_once()
 
         db = IndexDB(blobtrack_dir / "index.db")
         # Record the chunker settings; every later command checks them.
@@ -242,8 +228,8 @@ def cmd_add(filepath: str) -> None:
         _fail(str(exc))
 
     try:
-        from blobtrack.core.chunker import chunk_file_streaming
-        from blobtrack.core.hasher import hash_file_streaming, process_chunks
+        from blobtrack.core.chunker import MIN_CHUNK_SIZE, chunk_file_streaming
+        from blobtrack.core.hasher import process_chunks
 
         repo_root, index_db, local_store = _open_repo_storage()
     except SystemExit:
@@ -263,9 +249,18 @@ def cmd_add(filepath: str) -> None:
     started = _time.time()
     _warn_backend_once()
 
+    # Hash the whole file from the chunks as they stream past, so the file is
+    # read once and the boundary cache key matches exactly what was chunked.
+    file_sha = hashlib.sha256()
+
+    def _hash_as_we_go(chunks):
+        for chunk in chunks:
+            file_sha.update(chunk.data)
+            yield chunk
+
     try:
         processed_iter = process_chunks(
-            chunk_file_streaming(str(target)), batch_size=16, max_workers=8
+            _hash_as_we_go(chunk_file_streaming(str(target))), batch_size=16, max_workers=8
         )
     except Exception as exc:
         index_db.close()
@@ -276,9 +271,10 @@ def cmd_add(filepath: str) -> None:
     total_chunks = 0
     total_uncompressed = 0
     total_compressed = 0
+    boundaries: list[dict] = []
 
     progress = task_id = None
-    if HAS_RICH and console and file_size > 10 * 1024 * 1024:
+    if file_size > 10 * 1024 * 1024:
         try:
             progress = Progress(
                 SpinnerColumn(),
@@ -304,6 +300,9 @@ def cmd_add(filepath: str) -> None:
             total_chunks += 1
             total_uncompressed += pchunk.length
             total_compressed += len(pchunk.compressed_data)
+            boundaries.append(
+                {"hash": pchunk.hash, "offset": pchunk.offset, "length": pchunk.length}
+            )
 
             if local_store.has_chunk(pchunk.hash):
                 reused_chunks += 1
@@ -341,15 +340,20 @@ def cmd_add(filepath: str) -> None:
     if total_chunks == 0:
         _fail(f"file is empty or produced no chunks: {filepath}")
 
+    file_hash = file_sha.hexdigest()
     try:
         index_db = _open_repo_storage()[1]
         index_db.register_file(
             path=rel_posix,
-            file_hash=hash_file_streaming(str(target)),
+            file_hash=file_hash,
             size=file_size,
             last_modified=last_modified,
             status="tracked",
         )
+        # Let the next commit reuse these boundaries instead of chunking again.
+        # Small files are never looked up in the cache, so skip them.
+        if total_uncompressed > MIN_CHUNK_SIZE:
+            index_db.set_cached_chunks(file_hash, boundaries, total_uncompressed)
     except Exception as exc:
         _fail(f"failed to register file in database: {exc}")
     finally:
@@ -411,18 +415,18 @@ def _build_commit_tree(
     index_db: IndexDB,
     local_store,
     repo_root: pathlib.Path,
-) -> tuple[list[str] | None, list[dict], int, int, int, int]:
+) -> tuple[list[str] | None, list[dict], int, int, int]:
     """Chunk every tracked file, storing new chunks along the way.
 
     Returns ``(combined_hashes, file_chunk_mappings, files_count,
-    chunks_count, new_chunks_stored, cache_hits)``. Raises FileNotFoundError
+    chunks_count, new_chunks_stored)``. Raises FileNotFoundError
     if a tracked file is missing, rather than quietly dropping it.
     """
     from blobtrack.core.packer import compress
 
-    tracked = index_db.list_files(status="tracked") or index_db.list_files()
+    tracked = index_db.list_files()
     if not tracked:
-        return None, [], 0, 0, 0, 0
+        return None, [], 0, 0, 0
 
     tracked_sorted = sorted(tracked, key=lambda f: f["path"])
 
@@ -444,7 +448,6 @@ def _build_commit_tree(
     files_count = 0
     chunks_count = 0
     new_stored = 0
-    cache_hits = 0
 
     total_bytes = 0
     for record in tracked_sorted:
@@ -455,7 +458,7 @@ def _build_commit_tree(
             pass
 
     progress = task_id = None
-    if HAS_RICH and console and total_bytes > 10 * 1024 * 1024:
+    if total_bytes > 10 * 1024 * 1024:
         try:
             progress = Progress(
                 SpinnerColumn(),
@@ -548,7 +551,6 @@ def _build_commit_tree(
         files_count,
         chunks_count,
         new_stored,
-        cache_hits,
     )
 
 
@@ -574,7 +576,6 @@ def cmd_commit(message: str) -> None:
                 files_count,
                 chunks_count,
                 new_stored,
-                _cache_hits,
             ) = _build_commit_tree(index_db, local_store, repo_root)
         except FileNotFoundError as exc:
             _fail(str(exc))
@@ -625,7 +626,7 @@ def cmd_commit(message: str) -> None:
             commit_hash=commit_hash,
             message=message,
             parent_hash=parent_hash,
-            author=None,
+            author=_current_user(),
             timestamp=timestamp,
             merkle_root_hash=merkle_root,
             tree_data=tree_data,
@@ -699,34 +700,22 @@ def cmd_log() -> None:
         except Exception:
             return str(ts or "")
 
-    if HAS_RICH and Table is not None:
-        from rich.text import Text
-
-        table = Table(title=f"Commit history ({len(commits)} commits)", show_lines=True)
-        table.add_column("Hash", style="cyan", no_wrap=True)
-        table.add_column("Message", style="white")
-        table.add_column("Author", style="green")
-        table.add_column("Date", style="dim")
-        table.add_column("Parent", style="yellow")
-        for commit in commits:
-            # Text() so messages containing [brackets] aren't read as markup.
-            table.add_row(
-                commit["commit_hash"][:12],
-                Text((commit.get("message") or "")[:50]),
-                Text(commit.get("author") or "-"),
-                Text(_fmt(commit.get("timestamp"))),
-                Text((commit.get("parent_hash") or "")[:12] or "-"),
-            )
-        console.print(table)
-    else:
-        for commit in commits:
-            print(f"commit {commit['commit_hash']}")
-            print(f"  Message: {commit.get('message', '')}")
-            print(f"  Author: {commit.get('author') or '-'}")
-            print(f"  Date: {_fmt(commit.get('timestamp'))}")
-            print(f"  Parent: {commit.get('parent_hash') or '-'}")
-            print(f"  Merkle: {(commit.get('merkle_root_hash') or '')[:12]}")
-            print()
+    table = Table(title=f"Commit history ({len(commits)} commits)", show_lines=True)
+    table.add_column("Hash", style="cyan", no_wrap=True)
+    table.add_column("Message", style="white")
+    table.add_column("Author", style="green")
+    table.add_column("Date", style="dim")
+    table.add_column("Parent", style="yellow")
+    for commit in commits:
+        # Text() so messages containing [brackets] aren't read as markup.
+        table.add_row(
+            commit["commit_hash"][:12],
+            Text((commit.get("message") or "")[:50]),
+            Text(commit.get("author") or "-"),
+            Text(_fmt(commit.get("timestamp"))),
+            Text((commit.get("parent_hash") or "")[:12] or "-"),
+        )
+    console.print(table)
 
     _print_plain(
         f"Displayed {len(commits)} commit(s) | branch "
@@ -802,7 +791,7 @@ def _restore_commit(
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         progress = task_id = None
-        if HAS_RICH and len(chunk_refs) > 32:
+        if len(chunk_refs) > 32:
             try:
                 progress = Progress(
                     SpinnerColumn(),
@@ -1016,7 +1005,7 @@ def _resolve_rm_targets(
             )
         return sorted(descendants)
 
-    raise SystemExit(1)
+    _fail(f"not tracked: {filepath}")
 
 
 # --- fsck ---
@@ -1087,8 +1076,8 @@ def cmd_fsck() -> None:
 
         if unrecorded_active:
             _print_plain(
-                f"note: {len(unrecorded_active)} referenced chunk(s) have no "
-                f"metadata row; 'blob fsck --repair' would add them.",
+                f"note: {len(unrecorded_active)} referenced chunk(s) have no size "
+                f"record in the database. Restoring files is not affected.",
                 style="yellow",
             )
 
@@ -1180,7 +1169,6 @@ def cmd_migrate(dry_run: bool = False) -> None:
     repo_root, index_db, local_store = _open_repo_storage()
 
     try:
-        before = len(local_store.list_chunks())
         if dry_run:
             legacy = [
                 entry.name
@@ -1207,8 +1195,7 @@ def cmd_migrate(dry_run: bool = False) -> None:
     else:
         _print_success(
             f"Migrated {migrated} chunk(s) into the fan-out layout "
-            f"({_format_bytes(moved_bytes)}); {after} chunk(s) total, "
-            f"verified {before} before."
+            f"({_format_bytes(moved_bytes)}); {after} chunk(s) total."
         )
 
 
@@ -1326,10 +1313,12 @@ def cmd_merge(branch: str) -> None:
             return
 
         def _snapshot(commit_hash: str) -> dict[str, list[str]]:
+            # Ordered chunk list per file. Keep repeats: a file can use the
+            # same chunk more than once.
             grouped: dict[str, list[str]] = defaultdict(list)
             for ref in index_db.get_commit_chunk_refs(commit_hash):
                 grouped[ref["file_path"]].append(ref["chunk_hash"])
-            return {path: sorted(set(hashes), key=hashes.index) for path, hashes in grouped.items()}
+            return dict(grouped)
 
         ours = _snapshot(current_head)
         theirs = _snapshot(other_head)
@@ -1398,6 +1387,7 @@ def cmd_merge(branch: str) -> None:
             commit_hash=commit_hash,
             message=message,
             parent_hash=current_head,
+            author=_current_user(),
             timestamp=timestamp,
             merkle_root_hash=tree.hash,
             tree_data=serialize_tree(tree),
@@ -1448,29 +1438,17 @@ def _sync_stats_table(title: str, stats: dict, elapsed: float) -> None:
 
     mode = "Merkle delta" if stats.get("used_merkle_delta") else "full sync"
 
-    if HAS_RICH and Table is not None:
-        from rich.text import Text
-
-        table = Table(title=title, show_lines=False)
-        table.add_column("Metric", style="cyan", no_wrap=True)
-        table.add_column("Value", style="white")
-        table.add_row("Commits synced", str(commits_synced))
-        table.add_row("Chunks transferred", str(transferred))
-        table.add_row("Chunks skipped (dedup)", str(skipped))
-        table.add_row("Bytes transferred", bytes_str)
-        table.add_row("Throughput", tp_str)
-        table.add_row("Elapsed", f"{elapsed:.2f}s")
-        table.add_row("Delta mode", Text(mode))
-        console.print(table)
-    else:
-        print(f"{title}")
-        print(f"  Commits synced:         {commits_synced}")
-        print(f"  Chunks transferred:     {transferred}")
-        print(f"  Chunks skipped (dedup): {skipped}")
-        print(f"  Bytes transferred:      {bytes_str}")
-        print(f"  Throughput:             {tp_str}")
-        print(f"  Elapsed:                {elapsed:.2f}s")
-        print(f"  Delta mode:             {mode}")
+    table = Table(title=title, show_lines=False)
+    table.add_column("Metric", style="cyan", no_wrap=True)
+    table.add_column("Value", style="white")
+    table.add_row("Commits synced", str(commits_synced))
+    table.add_row("Chunks transferred", str(transferred))
+    table.add_row("Chunks skipped (dedup)", str(skipped))
+    table.add_row("Bytes transferred", bytes_str)
+    table.add_row("Throughput", tp_str)
+    table.add_row("Elapsed", f"{elapsed:.2f}s")
+    table.add_row("Delta mode", Text(mode))
+    console.print(table)
 
 
 def cmd_push(remote: str) -> None:

@@ -16,16 +16,11 @@ class ProcessedChunk:
     hash: str
     compressed_data: bytes
 
-    @property
-    def has_payload(self) -> bool:
-        """False when compression was skipped via ``needs_payload``."""
-        return bool(self.compressed_data)
-
     def __repr__(self) -> str:
-        payload = f"{len(self.compressed_data)}B" if self.has_payload else "no-payload"
         return (
             f"ProcessedChunk(index={self.index}, offset={self.offset}, "
-            f"length={self.length}, hash={self.hash[:12]}..., {payload})"
+            f"length={self.length}, hash={self.hash[:12]}..., "
+            f"{len(self.compressed_data)}B)"
         )
 
 
@@ -46,21 +41,13 @@ def hash_file_streaming(filepath: str) -> str:
     return sha256.hexdigest()
 
 
-def _process_single_chunk(chunk_data, needs_payload=None) -> ProcessedChunk:
-    chunk_hash = hash_bytes(chunk_data.data)
-
-    if needs_payload is None or needs_payload(chunk_hash):
-        compressed = compress(chunk_data.data)
-    else:
-        # Caller already has this chunk; skip compressing it.
-        compressed = b""
-
+def _process_single_chunk(chunk_data) -> ProcessedChunk:
     return ProcessedChunk(
         index=chunk_data.index,
         offset=chunk_data.offset,
         length=chunk_data.length,
-        hash=chunk_hash,
-        compressed_data=compressed,
+        hash=hash_bytes(chunk_data.data),
+        compressed_data=compress(chunk_data.data),
     )
 
 
@@ -68,13 +55,10 @@ def process_chunks(
     chunk_stream: Generator,
     batch_size: int = 16,
     max_workers: int = 8,
-    needs_payload=None,
 ) -> Generator[ProcessedChunk, None, None]:
     """Hash and compress chunks on a thread pool, yielding them in order.
 
     Chunks are processed ``batch_size`` at a time to bound memory.
-    ``needs_payload``, if given, is called with each chunk hash; when it
-    returns False the chunk is hashed but not compressed.
     """
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         batch = []
@@ -83,12 +67,12 @@ def process_chunks(
             batch.append(chunk)
 
             if len(batch) >= batch_size:
-                futures = [executor.submit(_process_single_chunk, c, needs_payload) for c in batch]
+                futures = [executor.submit(_process_single_chunk, c) for c in batch]
                 for future in futures:
                     yield future.result()
                 batch = []
 
         if batch:
-            futures = [executor.submit(_process_single_chunk, c, needs_payload) for c in batch]
+            futures = [executor.submit(_process_single_chunk, c) for c in batch]
             for future in futures:
                 yield future.result()

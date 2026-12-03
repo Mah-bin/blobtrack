@@ -18,7 +18,7 @@ blob log
 blob checkout <hash>      # get any old version back
 ```
 
-Python 3.10+ · MIT license · 210 tests
+Python 3.10+ · MIT license · 259 tests
 
 ---
 

@@ -100,18 +100,15 @@ give anyway (it can't cut before the minimum), just without the cost.
 
 **`chunk_offsets(filepath, ...)`** returns just the `(offset, length)` pairs.
 
-**`read_chunk_at(filepath, offset, length)`** reads one byte range.
-
-**`get_file_info(filepath)`** returns name, absolute path, size in bytes and a
-human-readable size.
-
 ### Boundary cache
 
 Chunking the same bytes always gives the same boundaries, so `commit` doesn't
 re-chunk files it has seen before. It hashes the whole file (fast, since
 `hashlib` runs in C), looks the hash up in the `chunk_cache` table, and only
-chunks on a miss. That logic lives in `cli/commands.py`
-(`_resolve_file_chunks`), with the table in `storage/index_db.py`.
+chunks on a miss. `blob add` fills the cache as it chunks a file, so the
+commit right after it doesn't chunk the same file a second time. The lookup
+lives in `cli/commands.py` (`_resolve_file_chunks`), with the table in
+`storage/index_db.py`.
 
 ---
 
@@ -123,7 +120,7 @@ characters). SHA-256 is used for chunk names, Merkle nodes and commit hashes.
 **`hash_file_streaming(filepath)`** hashes a whole file, reading 64 MB at a
 time.
 
-**`process_chunks(chunk_stream, batch_size=16, max_workers=8, needs_payload=None)`**
+**`process_chunks(chunk_stream, batch_size=16, max_workers=8)`**
 takes the chunks from `chunk_file_streaming` and hashes and compresses them in
 a thread pool. It works in batches of 16, so only that many chunks are in
 memory at once, and yields results in the original order as `ProcessedChunk`:
@@ -135,13 +132,8 @@ class ProcessedChunk:
     offset: int
     length: int
     hash: str               # SHA-256 of the uncompressed bytes
-    compressed_data: bytes  # empty if compression was skipped
+    compressed_data: bytes  # zstd-compressed chunk
 ```
-
-`needs_payload` is an optional function taking a chunk hash. If it returns
-False, the chunk is hashed but not compressed, and `compressed_data` is left
-empty (`has_payload` is then False). This is useful when the caller already
-has most chunks stored. `blob add` passes nothing and compresses everything.
 
 Threads help with zstd and SHA-256 because both release the GIL while they
 work.

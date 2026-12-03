@@ -31,7 +31,6 @@ Creates a repository in the current folder:
 ```
 .blobtrack/
   objects/     the stored chunks
-  commits/     reserved, currently unused
   index.db     SQLite database with files, commits, branches
 ```
 
@@ -54,7 +53,9 @@ Added 'video.mp4' -> 2 chunks (2 new, 0 reused, 0.0% dedup)
 ```
 
 Splits the file into chunks, hashes and compresses them, stores any chunk the
-repository doesn't already have, and marks the file as tracked.
+repository doesn't already have, and marks the file as tracked. The chunk
+boundaries are remembered, so the following `commit` doesn't have to chunk the
+file again.
 
 - The file must be inside the repository. Relative and absolute paths both
   work.
@@ -96,6 +97,7 @@ so an insertion that shifts later chunks around doesn't inflate the numbers.
 
 The commit hash is the SHA-256 of the Merkle root, message, timestamp and
 parent hash, so two commits of identical content still get different hashes.
+Your operating system user name is recorded as the author.
 
 ## log
 

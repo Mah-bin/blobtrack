@@ -101,28 +101,37 @@ class RemoteSync:
     ) -> tuple[list[str], bool]:
         """Return ``(chunk_hashes, used_merkle_delta)`` for these commits.
 
-        With a shared commit, this is the set diff between its tree and the
-        tree of the newest commit being sent. Without one (first sync), it's
+        Every commit being sent contributes its chunks, not just the newest,
+        since an in-between commit can use chunks the newest no longer does.
+        With a shared commit, chunks already in its tree are left out (set
+        diff against each commit's tree). Without one (first sync), it's
         every chunk the commits reference.
         """
-        newest = commits[-1] if commits else None
         baseline = cls._newest_common_commit(source_db, target_db)
-
-        if baseline is not None and newest is not None:
-            old_tree = _tree_from_commit(baseline)
-            new_tree = _tree_from_commit(source_db.get_commit(newest["commit_hash"]))
-            if old_tree is not None and new_tree is not None:
-                delta = compute_delta_by_set(old_tree, new_tree)
-                return list(delta["added"]), True
+        old_tree = _tree_from_commit(baseline) if baseline is not None else None
 
         hashes: list[str] = []
         seen: set[str] = set()
-        for commit in commits:
-            for chunk_hash in source_db.get_commit_chunk_hashes(commit["commit_hash"]):
+
+        def _add(chunk_hashes) -> None:
+            for chunk_hash in chunk_hashes:
                 if chunk_hash not in seen:
                     seen.add(chunk_hash)
                     hashes.append(chunk_hash)
-        return hashes, False
+
+        used_merkle = old_tree is not None
+        for commit in commits:
+            new_tree = (
+                _tree_from_commit(source_db.get_commit(commit["commit_hash"]))
+                if used_merkle
+                else None
+            )
+            if new_tree is not None:
+                _add(compute_delta_by_set(old_tree, new_tree)["added"])
+            else:
+                used_merkle = False
+                _add(source_db.get_commit_chunk_hashes(commit["commit_hash"]))
+        return hashes, used_merkle
 
     @staticmethod
     def _file_chunk_mappings(source_db: IndexDB, commit_hash: str) -> list[dict[str, Any]]:
@@ -143,189 +152,100 @@ class RemoteSync:
         cls,
         remote_path: str | Path,
         local_store: LocalStore,
-        local_db: IndexDB | None = None,
-        delta_chunks: list[str] | None = None,
-        commit_hash: str | None = None,
+        local_db: IndexDB,
     ) -> dict[str, Any]:
         """Copy commits and chunks the remote is missing. Creates the remote if needed.
 
-        ``delta_chunks`` overrides which chunks are sent; ``commit_hash`` pushes
-        a single commit. Without ``local_db`` only chunks are copied. Returns a
-        stats dict.
+        Returns a stats dict.
         """
         remote_store, remote_db = cls.init_remote(remote_path)
-
-        transferred_chunks = 0
-        transferred_bytes = 0
-        skipped_chunks = 0
-        commits_synced = 0
-
         try:
-            if local_db is not None:
-                if commit_hash:
-                    single = local_db.get_commit(commit_hash)
-                    commits_to_sync = [single] if single else []
-                else:
-                    commits_to_sync = cls._missing_commits(local_db, remote_db)
-            else:
-                commits_to_sync = []
-
-            if delta_chunks is not None:
-                candidate_hashes = list(delta_chunks)
-                used_merkle = False
-            elif commits_to_sync:
-                candidate_hashes, used_merkle = cls._delta_chunk_hashes(
-                    local_db, remote_db, commits_to_sync
-                )
-            elif local_store is not None:
-                # No commit metadata: send the whole store.
-                candidate_hashes = local_store.list_chunks()
-                used_merkle = False
-            else:
-                candidate_hashes = []
-                used_merkle = False
-
-            for chunk_hash in candidate_hashes:
-                if remote_store.has_chunk(chunk_hash):
-                    skipped_chunks += 1
-                    continue
-                if not local_store.has_chunk(chunk_hash):
-                    raise FileNotFoundError(
-                        f"cannot push: chunk {chunk_hash[:12]} is referenced by a "
-                        f"commit but missing from the local object store "
-                        f"(run 'blob fsck')"
-                    )
-
-                chunk_data = local_store.retrieve_chunk(chunk_hash, verify=True)
-                remote_store.store_chunk(chunk_hash, chunk_data)
-                transferred_chunks += 1
-                transferred_bytes += len(chunk_data)
-
-                if local_db is not None:
-                    meta = local_db.get_chunk(chunk_hash)
-                    remote_db.record_chunk(
-                        chunk_hash=chunk_hash,
-                        size_uncompressed=(meta or {}).get("size_uncompressed", 0),
-                        size_compressed=(meta or {}).get("size_compressed", len(chunk_data)),
-                    )
-
-            # Oldest first, so parents land before children.
-            if commits_to_sync:
-                for commit in commits_to_sync:
-                    c_hash = commit["commit_hash"]
-                    if remote_db.get_commit(c_hash) is not None:
-                        continue
-                    remote_db.save_commit(
-                        commit_hash=c_hash,
-                        message=commit["message"],
-                        parent_hash=commit.get("parent_hash"),
-                        author=commit.get("author"),
-                        timestamp=commit.get("timestamp"),
-                        merkle_root_hash=commit.get("merkle_root_hash"),
-                        tree_data=commit.get("tree_data"),
-                        file_chunk_mappings=cls._file_chunk_mappings(local_db, c_hash),
-                        parents=local_db.get_commit_parents(c_hash),
-                    )
-                    commits_synced += 1
+            return cls._transfer(local_store, local_db, remote_store, remote_db, "push")
         finally:
             remote_db.close()
-
-        return {
-            "transferred_chunks": transferred_chunks,
-            "transferred_bytes": transferred_bytes,
-            "skipped_chunks": skipped_chunks,
-            "commits_synced": commits_synced,
-            "used_merkle_delta": used_merkle,
-        }
 
     @classmethod
     def pull(
         cls,
         remote_path: str | Path,
         local_store: LocalStore,
-        local_db: IndexDB | None = None,
-        commit_hash: str | None = None,
+        local_db: IndexDB,
     ) -> dict[str, Any]:
         """Copy commits and chunks we're missing from an existing remote.
 
-        Doesn't touch the working tree. ``commit_hash`` pulls a single commit.
-        Returns a stats dict.
+        Doesn't touch the working tree. Returns a stats dict.
         """
         bt_dir, objects_dir, db_path = cls._resolve_remote_paths(remote_path)
-        if not objects_dir.is_dir():
-            raise FileNotFoundError(f"Remote repository objects not found at {objects_dir}")
+        if not objects_dir.is_dir() or not db_path.is_file():
+            raise FileNotFoundError(f"no blobtrack repository at {bt_dir}")
 
         remote_store = LocalStore(objects_dir)
-        remote_db = IndexDB(db_path) if db_path.is_file() else None
+        remote_db = IndexDB(db_path)
+        try:
+            return cls._transfer(remote_store, remote_db, local_store, local_db, "pull")
+        finally:
+            remote_db.close()
+
+    @classmethod
+    def _transfer(
+        cls,
+        source_store: LocalStore,
+        source_db: IndexDB,
+        target_store: LocalStore,
+        target_db: IndexDB,
+        direction: str,
+    ) -> dict[str, Any]:
+        """Copy the commits ``target`` is missing, and the chunks they need."""
+        commits = cls._missing_commits(source_db, target_db)
+        chunk_hashes, used_merkle = (
+            cls._delta_chunk_hashes(source_db, target_db, commits) if commits else ([], False)
+        )
 
         transferred_chunks = 0
         transferred_bytes = 0
         skipped_chunks = 0
-        commits_synced = 0
-        used_merkle = False
 
-        try:
-            if commit_hash and remote_db is not None:
-                single = remote_db.get_commit(commit_hash)
-                commits_to_sync = [single] if single else []
-            elif remote_db is not None and local_db is not None:
-                commits_to_sync = cls._missing_commits(remote_db, local_db)
-            else:
-                commits_to_sync = []
-
-            if commit_hash and remote_db is not None:
-                target_hashes = remote_db.get_commit_chunk_hashes(commit_hash)
-            elif commits_to_sync:
-                target_hashes, used_merkle = cls._delta_chunk_hashes(
-                    remote_db, local_db, commits_to_sync
+        for chunk_hash in chunk_hashes:
+            if target_store.has_chunk(chunk_hash):
+                skipped_chunks += 1
+                continue
+            if not source_store.has_chunk(chunk_hash):
+                where = "local" if direction == "push" else "remote"
+                raise FileNotFoundError(
+                    f"cannot {direction}: chunk {chunk_hash[:12]} is referenced by a "
+                    f"commit but missing from the {where} object store (run 'blob fsck')"
                 )
-            else:
-                target_hashes = remote_store.list_chunks()
 
-            for chunk_hash in target_hashes:
-                if local_store.has_chunk(chunk_hash):
-                    skipped_chunks += 1
-                    continue
-                if not remote_store.has_chunk(chunk_hash):
-                    raise FileNotFoundError(
-                        f"cannot pull: chunk {chunk_hash[:12]} is referenced by a "
-                        f"remote commit but missing from the remote object store"
-                    )
+            chunk_data = source_store.retrieve_chunk(chunk_hash, verify=True)
+            target_store.store_chunk(chunk_hash, chunk_data)
+            transferred_chunks += 1
+            transferred_bytes += len(chunk_data)
 
-                chunk_data = remote_store.retrieve_chunk(chunk_hash, verify=True)
-                local_store.store_chunk(chunk_hash, chunk_data)
-                transferred_chunks += 1
-                transferred_bytes += len(chunk_data)
+            meta = source_db.get_chunk(chunk_hash) or {}
+            target_db.record_chunk(
+                chunk_hash=chunk_hash,
+                size_uncompressed=meta.get("size_uncompressed", 0),
+                size_compressed=meta.get("size_compressed", len(chunk_data)),
+            )
 
-                if local_db is not None and remote_db is not None:
-                    meta = remote_db.get_chunk(chunk_hash)
-                    local_db.record_chunk(
-                        chunk_hash=chunk_hash,
-                        size_uncompressed=(meta or {}).get("size_uncompressed", 0),
-                        size_compressed=(meta or {}).get("size_compressed", len(chunk_data)),
-                    )
-
-            # Oldest first, so parents land before children.
-            if local_db is not None and commits_to_sync:
-                for commit in commits_to_sync:
-                    c_hash = commit["commit_hash"]
-                    if local_db.get_commit(c_hash) is not None:
-                        continue
-                    local_db.save_commit(
-                        commit_hash=c_hash,
-                        message=commit["message"],
-                        parent_hash=commit.get("parent_hash"),
-                        author=commit.get("author"),
-                        timestamp=commit.get("timestamp"),
-                        merkle_root_hash=commit.get("merkle_root_hash"),
-                        tree_data=commit.get("tree_data"),
-                        file_chunk_mappings=cls._file_chunk_mappings(remote_db, c_hash),
-                        parents=remote_db.get_commit_parents(c_hash),
-                    )
-                    commits_synced += 1
-        finally:
-            if remote_db is not None:
-                remote_db.close()
+        # Oldest first, so parents land before children.
+        commits_synced = 0
+        for commit in commits:
+            c_hash = commit["commit_hash"]
+            if target_db.get_commit(c_hash) is not None:
+                continue
+            target_db.save_commit(
+                commit_hash=c_hash,
+                message=commit["message"],
+                parent_hash=commit.get("parent_hash"),
+                author=commit.get("author"),
+                timestamp=commit.get("timestamp"),
+                merkle_root_hash=commit.get("merkle_root_hash"),
+                tree_data=source_db.get_commit(c_hash).get("tree_data"),
+                file_chunk_mappings=cls._file_chunk_mappings(source_db, c_hash),
+                parents=source_db.get_commit_parents(c_hash),
+            )
+            commits_synced += 1
 
         return {
             "transferred_chunks": transferred_chunks,

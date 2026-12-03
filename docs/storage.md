@@ -18,7 +18,6 @@ A repository on disk:
   objects/
     .tmp/           temporary files during writes
     ab/abcdef...    chunks, in folders named by the first two hash characters
-  commits/          reserved, currently unused
   index.db          SQLite database (WAL mode)
 ```
 
@@ -144,7 +143,6 @@ Commits:
 | `get_commit_chunk_hashes(h)` | Distinct chunk hashes in a commit |
 | `get_commit_parents(h)` | Ordered parent list |
 | `is_ancestor(a, b)` | Is `a` in `b`'s history? Used by `merge` |
-| `get_history(h)` | Commits reachable from `h`, newest first |
 
 Pass `include_tree=False` to `list_commits` whenever you don't need the Merkle
 tree. The serialized tree can be megabytes for a big repository.
@@ -180,9 +178,9 @@ removes them.
 repository folder (or its `.blobtrack` folder). There's no network layer.
 
 ```python
-RemoteSync.push(remote_path, local_store, local_db=None, delta_chunks=None, commit_hash=None)
-RemoteSync.pull(remote_path, local_store, local_db=None, commit_hash=None)
-RemoteSync.init_remote(remote_path)   # create a remote's folders and database
+RemoteSync.push(remote_path, local_store, local_db)   # creates the remote if needed
+RemoteSync.pull(remote_path, local_store, local_db)   # remote must already exist
+RemoteSync.init_remote(remote_path)                   # create a remote's folders and database
 ```
 
 Both return a stats dict: `transferred_chunks`, `transferred_bytes`,
@@ -193,21 +191,18 @@ Both return a stats dict: `transferred_chunks`, `transferred_bytes`,
 1. List the commits the source has and the target doesn't, oldest first, so
    parents always arrive before their children.
 2. Find the newest commit both sides already have.
-3. If there is one, compare its Merkle tree with the tree of the newest commit
-   being sent (`compute_delta_by_set`), and take the added chunks as the list
-   to copy. If there isn't one (first sync), copy every chunk the new commits
-   use.
-4. Copy each chunk the target is missing. Chunks are verified on read, so a
-   corrupt chunk isn't spread to another repository.
-5. Save the commit rows, including their full parent lists, on the target.
+3. For each commit being sent, compare its Merkle tree with the shared
+   commit's tree (`compute_delta_by_set`) and collect the added chunks. Every
+   commit counts, not just the newest: a commit in between can use chunks
+   the newest one no longer does. If there's no shared commit (first sync),
+   collect every chunk the new commits use.
+4. Copy each collected chunk the target is missing. Chunks are verified on
+   read, so a corrupt chunk isn't spread to another repository.
+5. Save the commits on the target, with their Merkle trees, chunk refs and
+   full parent lists.
 
 If a commit needs a chunk the source doesn't have, the sync stops with a
 `FileNotFoundError` instead of producing an incomplete copy.
 
 Branch refs aren't synced. `pull` never touches the working folder; use
 `checkout` afterwards.
-
-Step 3 only looks at the newest commit being sent. If several commits go
-across at once, chunks used only by the ones in between aren't in that list.
-Worth keeping in mind if you change this code. There's no test with more than
-one unsynced commit yet.

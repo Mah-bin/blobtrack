@@ -167,7 +167,6 @@ class TestCmdInit:
         cmd_init(cwd=tmp_path)
         assert (tmp_path / ".blobtrack").is_dir()
         assert (tmp_path / ".blobtrack" / "objects").is_dir()
-        assert (tmp_path / ".blobtrack" / "commits").is_dir()
         # index.db exists (created and initialized with schema)
         assert (tmp_path / ".blobtrack" / "index.db").stat().st_size >= 0
 

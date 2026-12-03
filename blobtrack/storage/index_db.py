@@ -293,11 +293,6 @@ class IndexDB:
         )
         return [dict(row) for row in cursor.fetchall()]
 
-    def count_chunks(self) -> int:
-        """Number of chunk rows."""
-        conn = self._get_connection()
-        return int(conn.execute("SELECT COUNT(*) FROM chunks;").fetchone()[0])
-
     def count_commits(self) -> int:
         """Number of commits."""
         conn = self._get_connection()
@@ -599,30 +594,6 @@ class IndexDB:
                     return True
                 stack.append(parent)
         return False
-
-    def get_history(self, commit_hash: str) -> list[str]:
-        """Return the hashes reachable from ``commit_hash``, newest first."""
-        if not commit_hash:
-            return []
-        history: list[str] = []
-        seen = set()
-        stack = [commit_hash]
-        while stack:
-            current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            history.append(current)
-            stack.extend(self.get_commit_parents(current))
-        history.sort(key=lambda h: (self.get_commit(h) or {}).get("timestamp") or 0, reverse=True)
-        return history
-
-    def delete_commit(self, commit_hash: str) -> bool:
-        """Delete a commit along with its chunk refs and parent rows."""
-        conn = self._get_connection()
-        with conn:
-            cursor = conn.execute("DELETE FROM commits WHERE commit_hash = ?;", (commit_hash,))
-            return cursor.rowcount > 0
 
     # --- Branches and config ---
 

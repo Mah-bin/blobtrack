@@ -5,7 +5,6 @@ import sys
 
 from blobtrack import __version__
 from blobtrack.cli import commands
-from blobtrack.cli.commands import _warn_backend_once
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rm = sub.add_parser("rm", help="Stop tracking a path")
     p_rm.add_argument("filepath", help="Path to stop tracking")
-    p_rm.add_argument("-r", "--recursive", action="store_true", help="Accepted for familiarity")
+    p_rm.add_argument("-r", "--recursive", action="store_true", help="Untrack every file under a folder")
 
     sub.add_parser("fsck", help="Verify repository integrity (missing and corrupt chunks)")
 
@@ -71,8 +70,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    _warn_backend_once()
-
     parser = build_parser()
     args = parser.parse_args()
 

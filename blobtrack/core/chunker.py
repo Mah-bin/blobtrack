@@ -125,7 +125,6 @@ def _select_backend() -> tuple:
 
 
 CDC_BACKEND, _NUMBA_OFFSET_FUNC = _select_backend()
-CDC_IS_NATIVE = CDC_BACKEND == "cython"
 
 
 def backend_description() -> str:
@@ -245,32 +244,3 @@ def chunk_file_streaming(filepath: str) -> Iterator[ChunkData]:
                 length=length,
                 data=handle.read(length),
             )
-
-
-def read_chunk_at(filepath: str, offset: int, length: int) -> bytes:
-    """Read ``length`` bytes starting at ``offset``."""
-    with open(filepath, "rb") as handle:
-        handle.seek(offset)
-        return handle.read(length)
-
-
-def get_file_info(filepath: str) -> dict:
-    """Return name, absolute path and size of a file."""
-    file_size = os.path.getsize(filepath)
-    return {
-        "filename": os.path.basename(filepath),
-        "filepath": os.path.abspath(filepath),
-        "size_bytes": file_size,
-        "size_human": _human_readable_size(file_size),
-    }
-
-
-def _human_readable_size(size_bytes: int) -> str:
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size_bytes < 1024.0:
-            return f"{size_bytes:.2f} {unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.2f} PB"
-
-
-
