@@ -1,12 +1,13 @@
 # blobtrack
 
-Version control for big binary files: videos, datasets, 3D models, large images.
+Version control for big binary files: datasets, raw footage, disk images, 3D models.
 
 It works a lot like git (`init`, `add`, `commit`, `checkout`, branches, push/pull),
 but it's built for files that git handles badly. Instead of saving a full copy of
 a file every time it changes, blobtrack splits it into chunks and only stores the
-chunks it hasn't seen before. Change a few kilobytes in a 20 GB video and the next
-commit stores a couple of megabytes, not another 20 GB.
+chunks it hasn't seen before. Append a day of new rows to a 20 GB dataset, or add
+a few new clips to a folder of footage, and the next commit stores just the new
+part, not another full copy.
 
 ```
 blob init
@@ -133,6 +134,26 @@ check out, every chunk is verified against its hash before it's written to
 disk.
 
 More in [docs/core.md](docs/core.md) and [docs/storage.md](docs/storage.md).
+
+## What it saves space on
+
+blobtrack can only reuse chunks whose bytes didn't change. So the savings depend
+on how a file changes, not just how big it is.
+
+**Saves a lot:** files that change in place or grow. Datasets, logs, databases,
+disk and VM images, uncompressed media (WAV, TIFF, BMP), intra-frame video
+(ProRes, DNxHD) and folders of raw footage or photos where you add, rename or
+copy files.
+
+**Saves little:** files that get re-compressed as a whole on every save, like
+re-exported H.264/H.265 video (MP4, MOV), JPEG and PNG edits, and ZIP archives.
+Exporting a video with a new overlay re-encodes the whole thing, so almost every
+byte changes and each version is stored nearly in full.
+
+Even then it's no worse than keeping full copies yourself, and you still get
+history, exact restores, integrity checks and backups that only send what's new.
+For video projects, version the source footage and project files, and treat
+exports as outputs.
 
 ## Good to know
 

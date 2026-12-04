@@ -133,6 +133,26 @@ edit. Compressed formats (PNG, JPEG, MP4, ZIP) often change throughout even for
 a small visual edit, so expect less reuse there. Files under 512 KB are always a
 single chunk.
 
+### A note on video
+
+Most editors re-encode the whole video when you export, even if you only added
+an overlay to a few seconds. With H.264 or H.265 that changes almost every byte
+of the file, so blobtrack stores close to a full copy of each export. That's not
+something blobtrack can work around: the data really is different.
+
+What works well for video:
+
+- **Raw footage.** Camera files never change after you shoot them. Commit the
+  folder once; later commits only store new clips.
+- **Edits that don't re-encode.** Trimming, joining or changing audio with
+  `ffmpeg -c copy`, or "smart rendering" in editors that support it, keep most
+  bytes the same.
+- **Intra-frame codecs** like ProRes or DNxHD compress each frame on its own,
+  so an edit mostly changes only the frames you touched.
+
+A good habit is to version the footage and the project file, and keep final
+exports out of the repository or commit only the ones you need to keep.
+
 ## 5. Look at history and go back
 
 ```
