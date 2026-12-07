@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import getpass
 import hashlib
+import json
 import pathlib
 import shutil
 import sys
@@ -724,6 +725,118 @@ def cmd_log() -> None:
     )
 
 
+# --- diff ---
+
+
+def _commit_snapshot(index_db: IndexDB, commit_hash: str) -> dict[str, list[tuple[str, int]]]:
+    """Each file in a commit, mapped to its ordered ``(chunk_hash, length)`` list.
+
+    Repeats are kept: a file can use the same chunk more than once.
+    """
+    snapshot: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for ref in index_db.get_commit_chunk_refs(commit_hash):
+        snapshot[ref["file_path"]].append((ref["chunk_hash"], ref["chunk_length"]))
+    return dict(snapshot)
+
+
+def cmd_diff(old_ref: str | None = None, new_ref: str | None = None, as_json: bool = False) -> None:
+    """Show which files changed between two commits, and how much new data.
+
+    With no references, compares the current branch's latest commit with its
+    parent. With one, compares that commit with its parent.
+    """
+    from blobtrack.core.differ import diff_snapshots
+
+    repo_root, index_db, _ = _open_repo_storage()
+
+    try:
+        try:
+            if new_ref is not None:
+                old_hash = _resolve_commit_reference(index_db, old_ref)
+                new_hash = _resolve_commit_reference(index_db, new_ref)
+            else:
+                if old_ref is None:
+                    branch = short_branch_name(index_db.get_current_branch())
+                    new_hash = index_db.get_branch_head(branch)
+                    if not new_hash:
+                        _fail(f"branch '{branch}' has no commits")
+                else:
+                    new_hash = _resolve_commit_reference(index_db, old_ref)
+                parents = index_db.get_commit_parents(new_hash)
+                old_hash = parents[0] if parents else None
+        except KeyError as exc:
+            _fail(str(exc.args[0]) if exc.args else str(exc))
+
+        old = _commit_snapshot(index_db, old_hash) if old_hash else {}
+        new = _commit_snapshot(index_db, new_hash)
+    finally:
+        try:
+            index_db.close()
+        except Exception:
+            pass
+
+    result = diff_snapshots(old, new)
+
+    if as_json:
+        payload = {
+            "old": old_hash,
+            "new": new_hash,
+            "new_bytes": result.new_bytes,
+            "total_bytes": result.total_bytes,
+            "changes": [vars(change) for change in result.changes],
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return
+
+    old_label = old_hash[:12] if old_hash else "(empty)"
+    _print_plain(f"Comparing {old_label} -> {new_hash[:12]}", style="dim")
+
+    if not result.changes:
+        _print_success("No differences.")
+        return
+
+    table = Table(show_header=True, show_lines=False)
+    table.add_column("Change", no_wrap=True)
+    table.add_column("Path")
+    table.add_column("Size", justify="right", no_wrap=True)
+    table.add_column("Detail")
+    colours = {"added": "green", "removed": "red", "modified": "yellow", "renamed": "cyan"}
+
+    for change in result.changes:
+        if change.kind == "modified":
+            size = f"{_format_bytes(change.old_size)} -> {_format_bytes(change.new_size)}"
+            detail = (
+                f"{change.chunks_new} of {change.chunks_total} chunks new "
+                f"({_format_bytes(change.bytes_new)})"
+            )
+            path = Text(change.path)
+        elif change.kind == "renamed":
+            size = _format_bytes(change.new_size)
+            detail = "contents unchanged"
+            path = Text(f"{change.old_path} -> {change.path}")
+        elif change.kind == "added":
+            size = _format_bytes(change.new_size)
+            detail = (
+                f"{change.chunks_new} of {change.chunks_total} chunks new"
+                if change.chunks_new < change.chunks_total
+                else ""
+            )
+            path = Text(change.path)
+        else:
+            size = _format_bytes(change.old_size)
+            detail = ""
+            path = Text(change.path)
+        table.add_row(Text(change.kind, style=colours[change.kind]), path, size, detail)
+
+    console.print(table)
+    _print_plain(
+        f"{len(result.changes)} file(s) changed | "
+        f"{_format_bytes(result.new_bytes)} of new data | "
+        f"{result.reused_fraction:.1%} of the newer commit reused",
+        style="dim",
+    )
+
+
 # --- checkout ---
 
 
@@ -1313,12 +1426,10 @@ def cmd_merge(branch: str) -> None:
             return
 
         def _snapshot(commit_hash: str) -> dict[str, list[str]]:
-            # Ordered chunk list per file. Keep repeats: a file can use the
-            # same chunk more than once.
-            grouped: dict[str, list[str]] = defaultdict(list)
-            for ref in index_db.get_commit_chunk_refs(commit_hash):
-                grouped[ref["file_path"]].append(ref["chunk_hash"])
-            return dict(grouped)
+            return {
+                path: [chunk_hash for chunk_hash, _ in chunks]
+                for path, chunks in _commit_snapshot(index_db, commit_hash).items()
+            }
 
         ours = _snapshot(current_head)
         theirs = _snapshot(other_head)

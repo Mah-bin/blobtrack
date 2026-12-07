@@ -35,12 +35,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("log", help="Show commit history, newest first")
 
+    p_diff = sub.add_parser(
+        "diff",
+        help="Show what changed between two commits",
+        description=(
+            "Compare two commits. With one reference, compare it with its parent. "
+            "With none, compare the current branch's latest commit with its parent."
+        ),
+    )
+    p_diff.add_argument("old", nargs="?", help="Older commit or branch")
+    p_diff.add_argument("new", nargs="?", help="Newer commit or branch")
+    p_diff.add_argument("--json", action="store_true", help="Print the result as JSON")
+
     p_checkout = sub.add_parser("checkout", help="Restore a commit or branch into the working tree")
     p_checkout.add_argument("commit_hash", help="Commit hash (or abbreviation) or branch")
 
     p_rm = sub.add_parser("rm", help="Stop tracking a path")
     p_rm.add_argument("filepath", help="Path to stop tracking")
-    p_rm.add_argument("-r", "--recursive", action="store_true", help="Untrack every file under a folder")
+    p_rm.add_argument(
+        "-r", "--recursive", action="store_true", help="Untrack every file under a folder"
+    )
 
     sub.add_parser("fsck", help="Verify repository integrity (missing and corrupt chunks)")
 
@@ -82,6 +96,8 @@ def main() -> None:
             commands.cmd_commit(args.message)
         elif args.cmd == "log":
             commands.cmd_log()
+        elif args.cmd == "diff":
+            commands.cmd_diff(args.old, args.new, as_json=args.json)
         elif args.cmd == "checkout":
             commands.cmd_checkout(args.commit_hash)
         elif args.cmd == "rm":

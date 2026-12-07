@@ -19,7 +19,7 @@ blob log
 blob checkout <hash>      # get any old version back
 ```
 
-Python 3.10+ · MIT license · 259 tests
+Python 3.10+ · MIT license · 279 tests
 
 ---
 
@@ -78,6 +78,7 @@ See your history, and go back to any version:
 
 ```
 blob log
+blob diff                   # what the last commit changed
 blob checkout 3fa9c2        # first few characters of a hash from the log
 blob checkout main          # back to the latest version
 ```
@@ -102,6 +103,7 @@ blob push D:\backup\my-assets
 | `blob add <file>` | Start tracking a file, or stage its new contents |
 | `blob commit -m "msg"` | Save a version of every tracked file |
 | `blob log` | List commits, newest first |
+| `blob diff [a] [b]` | Show which files changed between two commits, and how much new data |
 | `blob checkout <hash or branch>` | Restore files from a commit |
 | `blob rm <path>` | Stop tracking a file (`-r` for a folder) |
 | `blob fsck` | Check that every stored chunk is present and undamaged |
@@ -161,7 +163,8 @@ exports as outputs.
   There's no server, login or encryption.
 - `merge` doesn't merge file contents. If the same file differs on both
   branches, it reports a conflict and you pick a version.
-- There's no `status`, `diff` or `show` yet. Use `log` to see what's happened.
+- There's no `status` yet, and `diff` compares commits, not your working folder.
+  Commit first, then `blob diff` to see what changed.
 - History only grows. `rm` stops tracking a file from now on, but old commits
   keep it (which is also why you can always get it back).
 - Nothing stops two `blob` commands from running on the same repository at the

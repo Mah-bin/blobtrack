@@ -14,7 +14,7 @@ General behaviour:
   options. `blob --version` also shows which chunking backend is active.
 
 Contents: [init](#init) · [add](#add) · [commit](#commit) · [log](#log) ·
-[checkout](#checkout) · [rm](#rm) · [fsck](#fsck) · [gc](#gc) ·
+[diff](#diff) · [checkout](#checkout) · [rm](#rm) · [fsck](#fsck) · [gc](#gc) ·
 [migrate](#migrate) · [branch](#branch) · [switch](#switch) · [merge](#merge) ·
 [push](#push) · [pull](#pull)
 
@@ -108,6 +108,50 @@ blob log
 Shows every commit in the repository, newest first, as a table of hash,
 message, author, date and parent, followed by the current branch and its head.
 Read-only.
+
+## diff
+
+```
+blob diff                 # latest commit on this branch vs its parent
+blob diff <commit>        # that commit vs its parent
+blob diff <old> <new>     # any two commits or branches
+blob diff <old> <new> --json
+```
+
+```
+Comparing d21738e70478 -> a011bec7428d
+
+  renamed   a.bin -> b.bin   700 bytes          contents unchanged
+  added     notes.txt        5 bytes
+  removed   old.bin          4.9 KB
+  modified  take3.bin        3.0 MB -> 3.0 MB   1 of 2 chunks new (2.2 MB)
+
+4 file(s) changed | 2.2 MB of new data | 25.5% of the newer commit reused
+```
+
+Lists every file that differs between two commits. References work the same
+as in `checkout`: a branch name, a full hash, or a unique prefix. Read-only,
+and it never reads your working files.
+
+- **added / removed:** the file is only in the newer / older commit.
+- **modified:** the file is in both with different contents. "1 of 2 chunks
+  new" means one of its chunks didn't exist anywhere in the older commit; the
+  rest were reused.
+- **renamed:** a file disappeared and another appeared with exactly the same
+  contents. A file that was renamed *and* edited shows as removed + added.
+
+A chunk only counts as new if the older commit doesn't have it in any file,
+so data that moved from one file to another isn't counted twice. The summary
+line counts each unique chunk once, even if several files share it.
+
+For the first commit there's no parent, so everything shows as added. For a
+merge commit, the comparison is with its first parent (the branch you merged
+into).
+
+`--json` prints the same information as JSON, for scripts.
+
+`diff` compares commits only. To see what you've changed since the last
+commit, commit first and then run `blob diff`.
 
 ## checkout
 

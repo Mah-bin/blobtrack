@@ -21,7 +21,7 @@ file ──> chunker ──> hasher ──> packer ──> (storage)
 | [`hasher.py`](#hasherpy) | SHA-256, and hashing + compressing chunks in parallel |
 | [`packer.py`](#packerpy) | zstd compress / decompress |
 | [`merkle_tree.py`](#merkle_treepy) | Build and serialize Merkle trees |
-| [`differ.py`](#differpy) | Compare two trees |
+| [`differ.py`](#differpy) | Compare two trees, or two commits file by file |
 | [`integrity.py`](#integritypy) | Verify stored chunks |
 
 ---
@@ -185,7 +185,9 @@ load commits without it (`include_tree=False`).
 
 ## differ.py
 
-Both functions take two trees and return
+### Chunk-level deltas
+
+These two functions take two trees and return
 `{"added": [...], "removed": [...], "unchanged": [...]}` lists of chunk
 hashes.
 
@@ -200,6 +202,38 @@ but one inserted chunk shifts everything after it. With one chunk inserted at
 the front of a 2,001-chunk file, it reports `+2001 -2001` where the set
 version reports `+1 -0`. It's kept for comparison and tests and isn't used by
 any command.
+
+### File-level changes
+
+**`diff_snapshots(old, new)`** powers `blob diff`. A snapshot maps each file
+path to its ordered list of `(chunk_hash, length)` pairs, which
+`cli/commands.py` builds from a commit's chunk refs (`_commit_snapshot`). It
+returns a `SnapshotDiff`:
+
+```python
+@dataclass
+class FileChange:
+    kind: str          # "added", "removed", "modified" or "renamed"
+    path: str
+    old_size: int
+    new_size: int
+    chunks_total: int  # chunks in the new version
+    chunks_new: int    # of those, how many the old snapshot has nowhere
+    bytes_new: int
+    old_path: str | None   # set for renames
+
+@dataclass
+class SnapshotDiff:
+    changes: list[FileChange]   # sorted by path
+    new_bytes: int              # unique chunks in new that old lacks
+    total_bytes: int            # all unique chunks in new
+    reused_fraction: float      # property: 1 - new_bytes / total_bytes
+```
+
+A chunk is "new" only if the old snapshot doesn't have it in any file, so data
+that moved between files counts as reused. Renames are exact: same chunks in
+the same order. It's a pure function with no database access, so it's tested
+directly in `tests/test_diff.py`.
 
 ---
 
