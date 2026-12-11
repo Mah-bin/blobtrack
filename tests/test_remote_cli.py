@@ -191,9 +191,13 @@ class TestPushIntegration:
         (local / "f.bin").write_bytes(b"data " * 2000)
         cmd_add(str(local / "f.bin"))
         cmd_commit("C1")
+        # Two missing levels: push only creates the last folder of the path.
+        # (A Windows path like Z:\missing is a plain file name on Linux.)
+        missing = tmp_path / "no_such_folder" / "remote"
         with pytest.raises(SystemExit) as exc:
-            cmd_push(r"Z:\nonexistent\path\that\does\not\exist")
+            cmd_push(str(missing))
         assert exc.value.code == 1
+        assert not missing.parent.exists()
 
 
 # ---------------------------------------------------------------------------
