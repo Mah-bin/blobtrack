@@ -111,7 +111,7 @@ jobs:
           blob branch feature
           blob migrate --dry-run
           rm demo.bin
-          first=$(blob log | grep -oE '^[|] [0-9a-f]{12}' | head -1 | tr -d '| ')
+          first=$(blob log | grep -oE '[0-9a-f]{12}' | head -1)
           blob checkout "${first:-none}"
           test -s demo.bin
           blob --version
